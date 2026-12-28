@@ -2052,13 +2052,16 @@ function useReport(dati, filtri) {
       const lordo = (o.items||[]).reduce((s,i)=>s+(i.price||0)*(i.qty||0), 0);
       const f = lordo ? (o.total||0)/lordo : 1;
       (o.items||[]).forEach(i => {
-        const r = per[i.name] || (per[i.name] = { nome:i.name, qty:0, tot:0, omaggio:0 });
+        const r = per[i.name] || (per[i.name] = { nome:i.name, qty:0, tot:0, omaggio:0,
+          base: i.variant ? i.name.replace(" ("+i.variant+")", "") : i.name,
+          categoria: i.cat || "Senza categoria",
+          centro: (c => c ? etichetta(c) : "Senza centro")(centroDi(tuttiCentri, i.cat)) });
         if (isOmaggio(o)) { r.omaggio += (i.qty||0); return; }
         r.qty += (i.qty||0); r.tot += (i.price||0)*(i.qty||0)*f;
       });
     });
     return Object.values(per).sort((a,b) => b.qty-a.qty || b.tot-a.tot || b.omaggio-a.omaggio);
-  }, [scopeO]);
+  }, [scopeO, tuttiCentri]);
 
   // Nel nome del file finiscono evento e centri scelti (es. report_festival_19-09-2026_CALCIO-VARCO.xlsx)
   const suffissoFile = () => centriSel.length
@@ -2297,29 +2300,75 @@ function useReport(dati, filtri) {
            filtroCentriJSX };
 }
 
-/* Elenco completo dei prodotti venduti nella giornata scelta */
-function ProdottiVenduti({ prodotti, isMobile }) {
-  const pezzi   = prodotti.reduce((s,d)=>s+d.qty, 0);
-  const incasso = prodotti.reduce((s,d)=>s+d.tot, 0);
-  const riga = { display:"grid", gridTemplateColumns:isMobile?"minmax(0,1fr) 58px 80px":"36px minmax(0,1fr) 90px 110px", gap:8, padding:isMobile?"7px 0":"8px 0", alignItems:"center", fontSize:isMobile?13:14, borderBottom:"1px solid #334155" };
+/* Elenco completo dei prodotti venduti nella giornata scelta. Si può raggruppare
+   per categoria, per centro di costo o unendo le varianti dello stesso prodotto:
+   ogni gruppo ha il suo subtotale e si apre e chiude toccandolo. */
+const CHIAVE_GRUPPI = CONFIG_PREFIX + "report_gruppi";
+function ProdottiVenduti({ prodotti, conCentri, isMobile }) {
+  const [scelta, setScelta] = useState(() => localStorage.getItem(CHIAVE_GRUPPI) || "");
+  const [chiusi, setChiusi] = useState([]);
+  const modi = [["","Elenco"],["categoria","Categoria"],...(conCentri?[["centro","Centro"]]:[]),["base","Unisci varianti"]];
+  const modo = modi.some(m=>m[0]===scelta) ? scelta : "";
+  const scegli = m => { setScelta(m); setChiusi([]); try { localStorage.setItem(CHIAVE_GRUPPI, m); } catch (e) {} };
+
+  const somma = righe => righe.reduce((t,d)=>({ qty:t.qty+d.qty, tot:t.tot+d.tot, omaggio:t.omaggio+d.omaggio }), { qty:0, tot:0, omaggio:0 });
+  const gruppi = React.useMemo(() => {
+    if (!modo) return null;
+    const per = new Map();
+    prodotti.forEach(d => per.set(d[modo], [...(per.get(d[modo])||[]), d]));
+    return [...per].map(([nome, righe]) => ({ nome, righe, ...somma(righe) }))
+      .sort((a,b) => b.qty-a.qty || b.tot-a.tot || b.omaggio-a.omaggio);
+  }, [prodotti, modo]);
+  // Un prodotto senza varianti resta una riga normale: non serve un gruppo da uno
+  const apribili = (gruppi||[]).filter(g => modo !== "base" || g.righe.length > 1).map(g => g.nome);
+  const tuttiChiusi = apribili.length > 0 && apribili.every(n => chiusi.includes(n));
+  const apriChiudi = n => setChiusi(p => p.includes(n) ? p.filter(x=>x!==n) : [...p, n]);
+
+  const totale = somma(prodotti);
+  const riga = { display:"grid", gridTemplateColumns:isMobile?"minmax(0,1fr) 58px 80px":"minmax(0,1fr) 90px 110px", gap:8, padding:isMobile?"7px 0":"8px 0", alignItems:"center", fontSize:isMobile?13:14, borderBottom:"1px solid #334155" };
   const destra = { textAlign:"right", fontWeight:700, whiteSpace:"nowrap" };
+  const numeri = d => <>
+    <span style={{...destra,color:"#fbbf24"}}>{d.qty}</span>
+    <span style={{...destra,color:"#4ade80"}}>{fmt(d.tot)}</span>
+  </>;
+  const omaggi = d => d.omaggio>0 && <span style={{color:"#94a3b8",fontSize:12,fontWeight:400}}> · 🎁 {d.omaggio} in omaggio</span>;
+  const prodotto = (d, dentro) => (
+    <div key={d.nome} style={{...riga,...(dentro?{paddingLeft:22}:{})}}>
+      <span style={{overflowWrap:"anywhere"}}>{d.nome}{omaggi(d)}</span>{numeri(d)}
+    </div>
+  );
+  const pillola = on => ({ background:on?"#dc2626":"#334155", border:"none", color:on?"#fff":"#e2e8f0", padding:"7px 12px", borderRadius:20, cursor:"pointer", fontSize:12, fontWeight:700, fontFamily:"inherit", whiteSpace:"nowrap" });
+
   return (
     <div style={{background:"#1e293b",borderRadius:isMobile?10:12,padding:isMobile?14:20,border:"1px solid #334155",marginBottom:isMobile?10:16}}>
       <h3 style={{fontSize:isMobile?14:15,fontWeight:700,marginBottom:10,color:"#f8fafc"}}>🛒 Prodotti venduti{prodotti.length ? " ("+prodotti.length+")" : ""}</h3>
       {!prodotti.length ? <div style={{color:"#64748b",fontSize:13}}>Nessun prodotto venduto in questa giornata</div> : <>
-        <div style={{...riga,color:"#64748b",fontSize:11,textTransform:"uppercase"}}>
-          {!isMobile && <span>#</span>}<span>Prodotto</span><span style={{textAlign:"right"}}>Pezzi</span><span style={{textAlign:"right"}}>Incasso</span>
+        <div style={{display:"flex",gap:6,flexWrap:"wrap",marginBottom:8}}>
+          {modi.map(([m,nome])=><button key={m} aria-pressed={modo===m} onClick={()=>scegli(m)} style={pillola(modo===m)}>{nome}</button>)}
         </div>
-        {prodotti.map((d,i)=>(
-          <div key={d.nome} style={riga}>
-            {!isMobile && <span style={{color:"#64748b",fontSize:12}}>{i+1}</span>}
-            <span style={{overflowWrap:"anywhere"}}>{d.nome}{d.omaggio>0 && <span style={{color:"#94a3b8",fontSize:12}}> · 🎁 {d.omaggio} in omaggio</span>}</span>
-            <span style={{...destra,color:"#fbbf24"}}>{d.qty}</span>
-            <span style={{...destra,color:"#4ade80"}}>{fmt(d.tot)}</span>
-          </div>
-        ))}
+        {apribili.length>0 && (
+          <button onClick={()=>setChiusi(tuttiChiusi?[]:apribili)} style={{background:"transparent",border:"none",color:"#94a3b8",padding:"6px 0",cursor:"pointer",fontSize:12,fontFamily:"inherit",textDecoration:"underline"}}>
+            {tuttiChiusi ? "Apri tutti i gruppi" : "Chiudi tutti i gruppi"}
+          </button>
+        )}
+        <div style={{...riga,color:"#64748b",fontSize:11,textTransform:"uppercase"}}>
+          <span>Prodotto</span><span style={{textAlign:"right"}}>Pezzi</span><span style={{textAlign:"right"}}>Incasso</span>
+        </div>
+        {!gruppi ? prodotti.map(d=>prodotto(d)) : gruppi.map(g => {
+          if (!apribili.includes(g.nome)) return prodotto(g.righe[0]);
+          const aperto = !chiusi.includes(g.nome);
+          return (
+            <div key={"gruppo "+g.nome}>
+              <button onClick={()=>apriChiudi(g.nome)} aria-expanded={aperto}
+                style={{...riga,width:"100%",background:"transparent",border:"none",borderBottom:"1px solid #334155",padding:"11px 0",cursor:"pointer",fontFamily:"inherit",textAlign:"left",fontWeight:800,color:"#f8fafc"}}>
+                <span style={{overflowWrap:"anywhere"}}><span style={{display:"inline-block",width:18,color:"#94a3b8"}}>{aperto?"▾":"▸"}</span>{g.nome}{omaggi(g)}</span>{numeri(g)}
+              </button>
+              {aperto && g.righe.map(d=>prodotto(d, true))}
+            </div>
+          );
+        })}
         <div style={{...riga,borderBottom:"none",fontWeight:900,color:"#f8fafc"}}>
-          {!isMobile && <span/>}<span>Totale</span><span style={destra}>{pezzi}</span><span style={destra}>{fmt(incasso)}</span>
+          <span>Totale</span><span style={destra}>{totale.qty}</span><span style={destra}>{fmt(totale.tot)}</span>
         </div>
       </>}
     </div>
@@ -2365,7 +2414,7 @@ function PaginaReport({ dati: datiEvento, cassa, filtriReport, pagina, isMobile 
           </div>
         ))}
       </div>
-      <ProdottiVenduti prodotti={prodottiVenduti} isMobile />
+      <ProdottiVenduti prodotti={prodottiVenduti} conCentri={!dati.modoSemplice} isMobile />
       {/* Incasso per centro di costo */}
       <div style={{background:"#1e293b",borderRadius:10,padding:"14px",border:"1px solid #334155",marginBottom:10}}>
         <div style={{fontSize:14,fontWeight:700,color:"#f8fafc",marginBottom:10}}>🏭 Incasso per centro di costo</div>
@@ -2432,7 +2481,7 @@ function PaginaReport({ dati: datiEvento, cassa, filtriReport, pagina, isMobile 
           </div>
         ))}
       </div>
-      <ProdottiVenduti prodotti={prodottiVenduti} />
+      <ProdottiVenduti prodotti={prodottiVenduti} conCentri={!dati.modoSemplice} />
       <div style={{marginBottom:16}}>
         <div style={{background:"#1e293b",borderRadius:12,padding:20,border:"1px solid #334155"}}>
           <h3 style={{fontSize:15,fontWeight:700,marginBottom:14,color:"#f8fafc"}}>💳 Metodi di Pagamento</h3>
