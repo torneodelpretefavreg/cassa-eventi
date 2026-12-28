@@ -2007,10 +2007,11 @@ function useReport(dati, filtri) {
   // Elenco delle giornate con ordini, dalla più recente alla più vecchia
   const reportDays = React.useMemo(() => {
     const set = {};
+    set[today] = true; // oggi si può scegliere anche prima della prima vendita
     orders.forEach(o => { const g = giornoDi(o.date); if (g) set[g] = true; });
     const key = s => { const p = s.split("/"); return (+p[2])*10000 + (+p[1])*100 + (+p[0]); };
     return Object.keys(set).sort((a,b) => key(b) - key(a));
-  }, [orders]);
+  }, [orders, today]);
 
   const { scopeO, scopeRev, totalRev, payBreak, topItems, omaggi, omaggiVal, centriBreak } = React.useMemo(() => {
     const inScope = reportDay==="all" ? ordersF : ordersF.filter(o=>giornoDi(o.date) === reportDay);
@@ -2042,6 +2043,22 @@ function useReport(dati, filtri) {
     const _centri = Object.entries(_centriBreak).sort((a,b)=>b[1].tot-a[1].tot);
     return { scopeO:inScope, scopeRev:_scopeRev, totalRev:_totalRev, payBreak:_payBreak, topItems:_topItems, omaggi:_omaggi, omaggiVal:_omaggiVal, centriBreak:_centri };
   }, [ordersF, reportDay, tuttiCentri]);
+
+  /* Tutti i prodotti venduti, con pezzi e incasso al netto degli sconti.
+     Gli omaggi si contano a parte: non entrano nell'incasso. */
+  const prodottiVenduti = React.useMemo(() => {
+    const per = {};
+    scopeO.forEach(o => {
+      const lordo = (o.items||[]).reduce((s,i)=>s+(i.price||0)*(i.qty||0), 0);
+      const f = lordo ? (o.total||0)/lordo : 1;
+      (o.items||[]).forEach(i => {
+        const r = per[i.name] || (per[i.name] = { nome:i.name, qty:0, tot:0, omaggio:0 });
+        if (isOmaggio(o)) { r.omaggio += (i.qty||0); return; }
+        r.qty += (i.qty||0); r.tot += (i.price||0)*(i.qty||0)*f;
+      });
+    });
+    return Object.values(per).sort((a,b) => b.qty-a.qty || b.tot-a.tot || b.omaggio-a.omaggio);
+  }, [scopeO]);
 
   // Nel nome del file finiscono evento e centri scelti (es. report_festival_19-09-2026_CALCIO-VARCO.xlsx)
   const suffissoFile = () => centriSel.length
@@ -2219,21 +2236,11 @@ function useReport(dati, filtri) {
     y = tavola(["Centro", "Incasso", "Pezzi"],
       centriBreak.map(([nome, d]) => [txt(nome), eur(d.tot), String(d.qty)]), y);
 
-    // Prodotti venduti: quantita' e incasso, tutti (non solo i primi 5)
-    const perProdotto = {};
-    scopeO.filter(o => !isOmaggio(o)).forEach(o => {
-      const lordo = (o.items||[]).reduce((s,i)=>s+(i.price||0)*(i.qty||0), 0);
-      const f = lordo ? (o.total||0)/lordo : 1;
-      (o.items||[]).forEach(i => {
-        const r = perProdotto[i.name] || { qty:0, tot:0 };
-        r.qty += (i.qty||0); r.tot += (i.price||0)*(i.qty||0)*f;
-        perProdotto[i.name] = r;
-      });
-    });
-    const prodotti = Object.entries(perProdotto).sort((a,b)=>b[1].tot-a[1].tot);
+    // Prodotti venduti: gli stessi numeri della pagina, qui ordinati per incasso
+    const prodotti = prodottiVenduti.filter(d=>d.qty>0).sort((a,b)=>b.tot-a.tot);
     y = titolo("Prodotti venduti", y);
     y = tavola(["Prodotto", "Quantità", "Incasso"],
-      prodotti.map(([n, d]) => [txt(n), String(d.qty), eur(d.tot)]), y);
+      prodotti.map(d => [txt(d.nome), String(d.qty), eur(d.tot)]), y);
 
     // Elenco scontrini
     doc.addPage();
@@ -2286,8 +2293,37 @@ function useReport(dati, filtri) {
   );
 
   return { deleteAllOrders, deleteOrder, reportDays, ordersF, scopeO, scopeRev, totalRev,
-           payBreak, topItems, omaggi, omaggiVal, centriBreak, exportExcel, exportPDF,
+           payBreak, prodottiVenduti, omaggi, omaggiVal, centriBreak, exportExcel, exportPDF,
            filtroCentriJSX };
+}
+
+/* Elenco completo dei prodotti venduti nella giornata scelta */
+function ProdottiVenduti({ prodotti, isMobile }) {
+  const pezzi   = prodotti.reduce((s,d)=>s+d.qty, 0);
+  const incasso = prodotti.reduce((s,d)=>s+d.tot, 0);
+  const riga = { display:"grid", gridTemplateColumns:isMobile?"minmax(0,1fr) 58px 80px":"36px minmax(0,1fr) 90px 110px", gap:8, padding:isMobile?"7px 0":"8px 0", alignItems:"center", fontSize:isMobile?13:14, borderBottom:"1px solid #334155" };
+  const destra = { textAlign:"right", fontWeight:700, whiteSpace:"nowrap" };
+  return (
+    <div style={{background:"#1e293b",borderRadius:isMobile?10:12,padding:isMobile?14:20,border:"1px solid #334155",marginBottom:isMobile?10:16}}>
+      <h3 style={{fontSize:isMobile?14:15,fontWeight:700,marginBottom:10,color:"#f8fafc"}}>🛒 Prodotti venduti{prodotti.length ? " ("+prodotti.length+")" : ""}</h3>
+      {!prodotti.length ? <div style={{color:"#64748b",fontSize:13}}>Nessun prodotto venduto in questa giornata</div> : <>
+        <div style={{...riga,color:"#64748b",fontSize:11,textTransform:"uppercase"}}>
+          {!isMobile && <span>#</span>}<span>Prodotto</span><span style={{textAlign:"right"}}>Pezzi</span><span style={{textAlign:"right"}}>Incasso</span>
+        </div>
+        {prodotti.map((d,i)=>(
+          <div key={d.nome} style={riga}>
+            {!isMobile && <span style={{color:"#64748b",fontSize:12}}>{i+1}</span>}
+            <span style={{overflowWrap:"anywhere"}}>{d.nome}{d.omaggio>0 && <span style={{color:"#94a3b8",fontSize:12}}> · 🎁 {d.omaggio} in omaggio</span>}</span>
+            <span style={{...destra,color:"#fbbf24"}}>{d.qty}</span>
+            <span style={{...destra,color:"#4ade80"}}>{fmt(d.tot)}</span>
+          </div>
+        ))}
+        <div style={{...riga,borderBottom:"none",fontWeight:900,color:"#f8fafc"}}>
+          {!isMobile && <span/>}<span>Totale</span><span style={destra}>{pezzi}</span><span style={destra}>{fmt(incasso)}</span>
+        </div>
+      </>}
+    </div>
+  );
 }
 
 /* ── PAGINA REPORT ── */
@@ -2299,7 +2335,7 @@ function PaginaReport({ dati: datiEvento, cassa, filtriReport, pagina, isMobile 
   const dati = limitato ? {...datiEvento, centri:centriLimite, tuttiCentri:datiEvento.centri, modoSemplice:centriLimite.length <= 1, limitato} : datiEvento;
   const { reportDay, setReportDay } = filtriReport;
   const { deleteAllOrders, deleteOrder, reportDays, ordersF, scopeO, scopeRev, totalRev,
-          payBreak, topItems, omaggi, omaggiVal, centriBreak, exportExcel, exportPDF,
+          payBreak, prodottiVenduti, omaggi, omaggiVal, centriBreak, exportExcel, exportPDF,
           filtroCentriJSX } = useReport(dati, filtriReport);
 
   if (isMobile) return (
@@ -2329,6 +2365,7 @@ function PaginaReport({ dati: datiEvento, cassa, filtriReport, pagina, isMobile 
           </div>
         ))}
       </div>
+      <ProdottiVenduti prodotti={prodottiVenduti} isMobile />
       {/* Incasso per centro di costo */}
       <div style={{background:"#1e293b",borderRadius:10,padding:"14px",border:"1px solid #334155",marginBottom:10}}>
         <div style={{fontSize:14,fontWeight:700,color:"#f8fafc",marginBottom:10}}>🏭 Incasso per centro di costo</div>
@@ -2338,18 +2375,6 @@ function PaginaReport({ dati: datiEvento, cassa, filtriReport, pagina, isMobile 
             <span style={{flex:1,fontSize:13,fontWeight:600}}>{nome}</span>
             <span style={{color:"#64748b",fontSize:12}}>{d.qty} pz</span>
             <span style={{fontWeight:700,color:"#4ade80",fontSize:13,minWidth:70,textAlign:"right"}}>{fmt(d.tot)}</span>
-          </div>
-        ))}
-      </div>
-      {/* Top prodotti */}
-      <div style={{background:"#1e293b",borderRadius:10,padding:"14px",border:"1px solid #334155",marginBottom:10}}>
-        <div style={{fontSize:14,fontWeight:700,color:"#f8fafc",marginBottom:10}}>🏆 Top Prodotti</div>
-        {!topItems.length&&<div style={{color:"#64748b",fontSize:13}}>Nessun dato</div>}
-        {topItems.map(([name,qty],i)=>(
-          <div key={name} style={{display:"flex",alignItems:"center",gap:8,padding:"6px 0",borderBottom:"1px solid #334155"}}>
-            <span style={{color:"#64748b",fontSize:12,width:20}}>#{i+1}</span>
-            <span style={{flex:1,fontSize:13}}>{name}</span>
-            <span style={{fontWeight:700,color:"#fbbf24",fontSize:13}}>{qty} pz</span>
           </div>
         ))}
       </div>
@@ -2407,7 +2432,8 @@ function PaginaReport({ dati: datiEvento, cassa, filtriReport, pagina, isMobile 
           </div>
         ))}
       </div>
-      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:16,marginBottom:16}}>
+      <ProdottiVenduti prodotti={prodottiVenduti} />
+      <div style={{marginBottom:16}}>
         <div style={{background:"#1e293b",borderRadius:12,padding:20,border:"1px solid #334155"}}>
           <h3 style={{fontSize:15,fontWeight:700,marginBottom:14,color:"#f8fafc"}}>💳 Metodi di Pagamento</h3>
           {!Object.keys(payBreak).length&&<p style={{color:"#64748b"}}>Nessun dato</p>}
@@ -2416,17 +2442,6 @@ function PaginaReport({ dati: datiEvento, cassa, filtriReport, pagina, isMobile 
               <span style={{textTransform:"capitalize",minWidth:70}}>{m}</span>
               <div style={{flex:1,height:8,background:"#334155",borderRadius:4,overflow:"hidden"}}><div style={{height:"100%",background:"#dc2626",borderRadius:4,width:`${(v/(scopeRev||1)*100).toFixed(0)}%`,minWidth:4}}/></div>
               <span style={{fontWeight:700,color:"#f87171",minWidth:70,textAlign:"right"}}>{fmt(v)}</span>
-            </div>
-          ))}
-        </div>
-        <div style={{background:"#1e293b",borderRadius:12,padding:20,border:"1px solid #334155"}}>
-          <h3 style={{fontSize:15,fontWeight:700,marginBottom:14,color:"#f8fafc"}}>🏆 Top 5 Prodotti</h3>
-          {!topItems.length&&<p style={{color:"#64748b"}}>Nessun dato</p>}
-          {topItems.map(([name,qty],i)=>(
-            <div key={name} style={{display:"flex",gap:10,padding:"6px 0",borderBottom:"1px solid #334155",alignItems:"center"}}>
-              <span style={{color:"#64748b",width:24}}>#{i+1}</span>
-              <span style={{flex:1}}>{name}</span>
-              <span style={{fontWeight:700,color:"#fbbf24"}}>{qty} pz</span>
             </div>
           ))}
         </div>
@@ -2654,7 +2669,14 @@ function POS({ theme, toggleTheme, apriEventi }) {
 
   // I filtri del report restano impostati quando si cambia pagina
   const today = giornoDi(new Date().toLocaleDateString("it-IT"));
-  const [reportDay, setReportDay] = useState(today); // giornata selezionata nel report ("all" = tutte)
+  // null = nessuna scelta: oggi se ci sono vendite, altrimenti tutte le giornate.
+  // Il menu deve sempre mostrare la giornata davvero usata nei conti: con "oggi"
+  // senza vendite il browser mostrava "Tutte le giornate", ma il filtro restava su
+  // oggi e riselezionare la stessa voce non faceva nulla.
+  const [giornoScelto, setReportDay] = useState(null); // "all" = tutte
+  const giorniVendite = React.useMemo(() => new Set(dati.orders.map(o => giornoDi(o.date))), [dati.orders]);
+  const reportDay = giornoScelto === "all" || giornoScelto === today || giorniVendite.has(giornoScelto) ? giornoScelto
+    : (giorniVendite.has(today) ? today : "all");
   const [reportCentri, setReportCentri] = useState([]);
   const filtriReport = { reportDay, setReportDay, reportCentri, setReportCentri };
 
