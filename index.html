@@ -2615,7 +2615,7 @@ function PaginaArticoli({ dati, isMobile }) {
 }
 
 /* ── PAGINA IMPOSTAZIONI ── */
-function PaginaImpostazioni({ dati, cassa, stampa, isMobile, apriEventi }) {
+function PaginaImpostazioni({ dati, cassa, stampa, agg, isMobile, apriEventi }) {
   const { rcptCfg, saveRcptCfg, resetRcptCfg, centri, saveCentri, syncStatus } = dati;
   const { anteprimaScontrino } = stampa;
 
@@ -2623,6 +2623,7 @@ function PaginaImpostazioni({ dati, cassa, stampa, isMobile, apriEventi }) {
     <div style={{flex:1,overflowY:"auto",padding:"12px 10px"}}>
       <div style={{fontSize:18,fontWeight:900,color:"#f8fafc",marginBottom:14}}>⚙️ Impostazioni</div>
       <CartaEvento apriEventi={apriEventi} />
+      <CartaAggiornamento agg={agg} />
       {isAdmin() && <GestioneUtenti />}
       {isAdmin() && <EditorPagine dati={dati} />}
       <CartaAccesso carrelloPieno={cassa.cart.length > 0} />
@@ -2649,6 +2650,7 @@ function PaginaImpostazioni({ dati, cassa, stampa, isMobile, apriEventi }) {
     <div style={{padding:24,maxWidth:1000,margin:"0 auto",width:"100%",overflowY:"auto",flex:1,minHeight:0}}>
       <h2 style={{fontSize:24,fontWeight:900,marginBottom:24,color:"#f8fafc"}}>⚙️ Impostazioni</h2>
       <CartaEvento apriEventi={apriEventi} />
+      <CartaAggiornamento agg={agg} />
       {isAdmin() && <GestioneUtenti />}
       {isAdmin() && <EditorPagine dati={dati} />}
       <CartaAccesso carrelloPieno={cassa.cart.length > 0} />
@@ -2668,6 +2670,82 @@ function PaginaImpostazioni({ dati, cassa, stampa, isMobile, apriEventi }) {
       <button onClick={anteprimaScontrino} style={{background:"#1d4ed8",border:"1px solid #3b82f6",color:"#fff",padding:"10px 24px",borderRadius:8,cursor:"pointer",fontFamily:"inherit",fontSize:14,fontWeight:700}}>🖨️ Scontrino di Prova</button>
       {isAdmin() && <ScontrinoConfig cfg={rcptCfg} save={saveRcptCfg} reset={resetRcptCfg} anteprima={anteprimaScontrino} centri={centri} saveCentri={saveCentri} isMobile={false} />}
       {isAdmin() && <FirebaseConfig syncStatus={syncStatus} />}
+    </div>
+  );
+}
+
+/* ── AGGIORNAMENTO DEL PROGRAMMA ──
+   Chi tiene la cassa aperta resta sulla versione caricata. Ogni tanto si confronta
+   il codice in uso con quello pubblicato: se è diverso c'è una versione nuova. Non
+   c'è nessun numero di versione da cambiare a ogni pubblicazione. */
+const MINUTI_CONTROLLO = 10;
+const CODICE_IN_USO = ["style", 'script[type="text/babel"]'].map(q => document.querySelector(q).textContent);
+async function cercaVersioneNuova() { // true = c'è, false = già aggiornato; senza rete dà errore
+  const stop = new AbortController();
+  const t = setTimeout(() => stop.abort(), 15000);
+  try {
+    const r = await fetch(location.pathname, { cache:"no-cache", signal:stop.signal });
+    const testo = r.ok ? (await r.text()).replace(/\r\n?/g, "\n") : "";
+    // La pagina di accesso di un Wi-Fi pubblico non è una versione nuova
+    if (!testo.includes('<div id="root">') || !testo.includes("function PaginaCassa(")) throw new Error("risposta non valida");
+    return !CODICE_IN_USO.every(c => testo.includes(c));
+  } finally { clearTimeout(t); }
+}
+
+function useAggiornamento(occupata) {
+  const [nuova, setNuova] = useState(false);
+  const [stato, setStato] = useState(""); // "" | controllo | aggiornato | errore
+  const controlla = async () => {
+    setStato("controllo");
+    try { const c = await cercaVersioneNuova(); setNuova(c); setStato(c ? "" : "aggiornato"); return c; }
+    catch (e) { setStato("errore"); return false; }
+  };
+  // Si ricarica solo se il sito risponde: senza rete la cassa resterebbe bianca
+  const aggiorna = async () => { if (!occupataRef.current && await controlla() && !occupataRef.current) window.location.reload(); };
+  const occupataRef = useRef(occupata);
+  occupataRef.current = occupata;
+
+  useEffect(() => {
+    let ultimo = 0;
+    const inSilenzio = () => {
+      if (document.hidden || Date.now() - ultimo < 60000) return;
+      ultimo = Date.now();
+      cercaVersioneNuova().then(setNuova).catch(() => {});
+    };
+    inSilenzio();
+    const t = setInterval(inSilenzio, MINUTI_CONTROLLO * 60000);
+    document.addEventListener("visibilitychange", inSilenzio);
+    return () => { clearInterval(t); document.removeEventListener("visibilitychange", inSilenzio); };
+  }, []);
+  return { nuova, stato, occupata, controlla, aggiorna };
+}
+
+function AvvisoAggiornamento({ agg }) {
+  if (!agg.nuova) return null;
+  const fermo = agg.occupata || agg.stato === "controllo";
+  return (
+    <div role="status" style={{background:"#1d4ed8",color:"#fff",padding:"8px 14px",display:"flex",alignItems:"center",justifyContent:"center",gap:12,flexShrink:0,fontSize:13,lineHeight:1.35}}>
+      <span><b>Nuova versione disponibile.</b>{agg.occupata ? " Finisci l'ordine in corso, poi aggiorna." : agg.stato==="errore" ? " Il sito non risponde: riprova tra poco." : ""}</span>
+      <button onClick={agg.aggiorna} disabled={fermo} style={{background:"#fff",border:"none",color:"#1d4ed8",padding:"9px 16px",borderRadius:8,cursor:fermo?"not-allowed":"pointer",opacity:fermo?0.55:1,fontFamily:"inherit",fontSize:13,fontWeight:800,flexShrink:0}}>
+        {agg.stato==="controllo" ? "Attendi…" : "Aggiorna"}
+      </button>
+    </div>
+  );
+}
+
+function CartaAggiornamento({ agg }) {
+  const testo = agg.nuova ? (agg.occupata ? "C'è una versione nuova. Finisci l'ordine in corso, poi aggiorna." : "C'è una versione nuova.")
+    : agg.stato === "aggiornato" ? "✅ Hai già l'ultima versione."
+    : agg.stato === "errore" ? "Il sito non risponde: controlla la connessione e riprova."
+    : "La cassa controlla da sola e ti avvisa quando esce una versione nuova.";
+  const fermo = agg.stato === "controllo" || (agg.nuova && agg.occupata);
+  return (
+    <div style={{background:"#1e293b",borderRadius:12,padding:16,border:"1px solid #334155",marginBottom:16}}>
+      <div style={{fontSize:15,fontWeight:700,marginBottom:8,color:"#f8fafc"}}>🔄 Aggiornamento</div>
+      <div role="status" style={{fontSize:13,color:"#94a3b8",lineHeight:1.6,marginBottom:12}}>{testo}</div>
+      <button onClick={agg.nuova ? agg.aggiorna : agg.controlla} disabled={fermo} style={{background:"#dc2626",border:"none",color:"#fff",padding:"11px 18px",borderRadius:8,cursor:fermo?"not-allowed":"pointer",opacity:fermo?0.55:1,fontFamily:"inherit",fontSize:13,fontWeight:700}}>
+        {agg.stato === "controllo" ? "Attendi…" : agg.nuova ? "Aggiorna ora" : "Controlla aggiornamenti"}
+      </button>
     </div>
   );
 }
@@ -2732,10 +2810,12 @@ function POS({ theme, toggleTheme, apriEventi }) {
   const { syncStatus } = dati;
   const { openDrawer } = stampa;
   const { flash } = cassa;
+  // Ricaricare perderebbe il carrello o gli scontrini ancora in stampa
+  const agg = useAggiornamento(cassa.cart.length > 0 || cassa.processing || view === "scontrino");
 
   const Componente = pagina.tipo === "scontrino" ? PaginaScontrino : TIPI_PAGINA[pagina.tipo].Componente;
   const contenutoPagina = (
-    <Componente key={pagina.id} pagina={pagina} dati={dati} cassa={cassa} stampa={stampa} filtriReport={filtriReport}
+    <Componente key={pagina.id} pagina={pagina} dati={dati} cassa={cassa} stampa={stampa} filtriReport={filtriReport} agg={agg}
                 view={vista} setView={setView} isMobile={isMobile}
                 apriEventi={() => apriEventi(cassa.cart.length > 0)} />
   );
@@ -2774,6 +2854,7 @@ function POS({ theme, toggleTheme, apriEventi }) {
         {flash}
       </div>}
 
+      <AvvisoAggiornamento agg={agg} />
       {contenutoPagina}
     </div>
   );
@@ -2806,6 +2887,7 @@ function POS({ theme, toggleTheme, apriEventi }) {
 
       {flash&&<div style={{position:"fixed",top:70,left:"50%",transform:"translateX(-50%)",background:"#22c55e",color:"#fff",padding:"8px 24px",borderRadius:20,fontWeight:700,zIndex:999,fontSize:14,pointerEvents:"none"}}>{flash}</div>}
 
+      <AvvisoAggiornamento agg={agg} />
       {contenutoPagina}
     </div>
   );
