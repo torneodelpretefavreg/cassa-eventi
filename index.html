@@ -2132,6 +2132,16 @@ const dataInNumero = g => { const p = String(g).split("/"); return (+p[2]||0)*10
 const perCentroPagamento = righe => gruppiPagamenti(righe, "centro").sort((a,b) => b.tot-a.tot);
 const perGiornoPagamento = righe => gruppiPagamenti(righe, "giorno").sort((a,b) => dataInNumero(b.nome)-dataInNumero(a.nome));
 
+/* Somma le righe dello stesso prodotto, dal più venduto */
+const unisciProdotti = righe => {
+  const per = new Map();
+  righe.forEach(a => {
+    const r = per.get(a.nome);
+    if (r) { r.qty += a.qty; r.tot += a.tot; r.omaggio += a.omaggio; } else per.set(a.nome, {...a});
+  });
+  return [...per.values()].sort((a,b) => b.qty-a.qty || b.tot-a.tot || b.omaggio-a.omaggio);
+};
+
 /* ── CALCOLI DEL REPORT ── */
 function useReport(dati, filtri) {
   const { orders, setOrders, coda, togliVendita, centri, modoSemplice } = dati;
@@ -2230,22 +2240,22 @@ function useReport(dati, filtri) {
 
   /* Tutti i prodotti venduti, con pezzi e incasso al netto degli sconti.
      Gli omaggi si contano a parte: non entrano nell'incasso. */
-  const prodottiVenduti = React.useMemo(() => {
-    const per = {};
+  const articoliVenduti = React.useMemo(() => {
+    const out = [];
     scopeO.forEach(o => {
       const lordo = (o.items||[]).reduce((s,i)=>s+(i.price||0)*(i.qty||0), 0);
       const f = lordo ? (o.total||0)/lordo : 1;
       (o.items||[]).forEach(i => {
-        const r = per[i.name] || (per[i.name] = { nome:i.name, qty:0, tot:0, omaggio:0,
-          base: i.variant ? i.name.replace(" ("+i.variant+")", "") : i.name,
-          categoria: i.cat || "Senza categoria",
-          centro: (c => c ? etichetta(c) : "Senza centro")(centroDi(tuttiCentri, i.cat)) });
-        if (isOmaggio(o)) { r.omaggio += (i.qty||0); return; }
-        r.qty += (i.qty||0); r.tot += (i.price||0)*(i.qty||0)*f;
+        const c = centroDi(tuttiCentri, i.cat), dono = isOmaggio(o), qty = i.qty||0;
+        out.push({ nome:i.name, base: i.variant ? i.name.replace(" ("+i.variant+")", "") : i.name,
+          categoria: i.cat || "Senza categoria", centro: c ? etichetta(c) : "Senza centro",
+          giorno: giornoDi(o.date) || "Senza data", metodo: metodoDi(o),
+          qty: dono ? 0 : qty, tot: dono ? 0 : (i.price||0)*qty*f, omaggio: dono ? qty : 0 });
       });
     });
-    return Object.values(per).sort((a,b) => b.qty-a.qty || b.tot-a.tot || b.omaggio-a.omaggio);
+    return out;
   }, [scopeO, tuttiCentri]);
+  const prodottiVenduti = React.useMemo(() => unisciProdotti(articoliVenduti), [articoliVenduti]);
 
   const pagamenti = React.useMemo(() => {
     const out = [];
@@ -2513,7 +2523,7 @@ function useReport(dati, filtri) {
   );
 
   return { deleteAllOrders, deleteOrder, reportDays, ordersF, scopeO, scopeRev, totalRev,
-           pagamenti, prodottiVenduti, omaggi, omaggiVal, centriBreak, exportExcel, exportPDF,
+           pagamenti, articoliVenduti, omaggi, omaggiVal, centriBreak, exportExcel, exportPDF,
            filtroCentriJSX };
 }
 
@@ -2521,21 +2531,24 @@ function useReport(dati, filtri) {
    per categoria, per centro di costo o unendo le varianti dello stesso prodotto:
    ogni gruppo ha il suo subtotale e si apre e chiude toccandolo. */
 const CHIAVE_GRUPPI = CONFIG_PREFIX + "report_gruppi";
-function ProdottiVenduti({ prodotti, conCentri, isMobile }) {
-  const [scelta, setScelta] = useState(() => localStorage.getItem(CHIAVE_GRUPPI) || "");
+function ProdottiVenduti({ articoli, scelta, scegli, conCentri, conGiorni, isMobile }) {
   const [chiusi, setChiusi] = useState([]);
-  const modi = [["","Elenco"],["categoria","Categoria"],...(conCentri?[["centro","Centro"]]:[]),["base","Unisci varianti"]];
+  const modi = [["","Elenco"],["categoria","Categoria"],...(conCentri?[["centro","Centro"]]:[]),...(conGiorni?[["giorno","Giornata"]]:[]),["metodo","Pagamento"],["base","Unisci varianti"]];
   const modo = modi.some(m=>m[0]===scelta) ? scelta : "";
-  const scegli = m => { setScelta(m); setChiusi([]); try { localStorage.setItem(CHIAVE_GRUPPI, m); } catch (e) {} };
+  useEffect(() => setChiusi([]), [modo]);
+  const prodotti = React.useMemo(() => unisciProdotti(articoli), [articoli]);
 
   const somma = righe => righe.reduce((t,d)=>({ qty:t.qty+d.qty, tot:t.tot+d.tot, omaggio:t.omaggio+d.omaggio }), { qty:0, tot:0, omaggio:0 });
   const gruppi = React.useMemo(() => {
     if (!modo) return null;
     const per = new Map();
-    prodotti.forEach(d => per.set(d[modo], [...(per.get(d[modo])||[]), d]));
-    return [...per].map(([nome, righe]) => ({ nome, righe, ...somma(righe) }))
-      .sort((a,b) => b.qty-a.qty || b.tot-a.tot || b.omaggio-a.omaggio);
-  }, [prodotti, modo]);
+    articoli.forEach(a => { if (!per.has(a[modo])) per.set(a[modo], []); per.get(a[modo]).push(a); });
+    return [...per].map(([nome, rr]) => { const righe = unisciProdotti(rr); return { nome, righe, ...somma(righe) }; })
+      .sort((a,b) => modo === "giorno" ? dataInNumero(b.nome)-dataInNumero(a.nome)
+        : modo === "metodo" ? ordineMetodo(a.nome)-ordineMetodo(b.nome)
+        : b.qty-a.qty || b.tot-a.tot || b.omaggio-a.omaggio);
+  }, [articoli, modo]);
+  const nomeGruppo = n => modo === "metodo" ? iconaMetodo(n) + " " + nomeMetodo(n) : n;
   // Un prodotto senza varianti resta una riga normale: non serve un gruppo da uno
   const apribili = (gruppi||[]).filter(g => modo !== "base" || g.righe.length > 1).map(g => g.nome);
   const tuttiChiusi = apribili.length > 0 && apribili.every(n => chiusi.includes(n));
@@ -2578,7 +2591,7 @@ function ProdottiVenduti({ prodotti, conCentri, isMobile }) {
             <div key={"gruppo "+g.nome}>
               <button onClick={()=>apriChiudi(g.nome)} aria-expanded={aperto}
                 style={{...riga,width:"100%",background:"transparent",border:"none",borderBottom:"1px solid #334155",padding:"11px 0",cursor:"pointer",fontFamily:"inherit",textAlign:"left",fontWeight:800,color:"#f8fafc"}}>
-                <span style={{overflowWrap:"anywhere"}}><span style={{display:"inline-block",width:18,color:"#94a3b8"}}>{aperto?"▾":"▸"}</span>{g.nome}{omaggi(g)}</span>{numeri(g)}
+                <span style={{overflowWrap:"anywhere"}}><span style={{display:"inline-block",width:18,color:"#94a3b8"}}>{aperto?"▾":"▸"}</span>{nomeGruppo(g.nome)}{omaggi(g)}</span>{numeri(g)}
               </button>
               {aperto && g.righe.map(d=>prodotto(d, true))}
             </div>
@@ -2595,12 +2608,11 @@ function ProdottiVenduti({ prodotti, conCentri, isMobile }) {
 /* Quanto è entrato in contanti, carta e Satispay. Si può vedere per metodo, oppure
    raggruppato per centro o per giornata: ogni gruppo si apre e chiude toccandolo. */
 const CHIAVE_PAGAMENTI = CONFIG_PREFIX + "report_pagamenti";
-function MetodiPagamento({ righe, conCentri, conGiorni, isMobile }) {
-  const [scelta, setScelta] = useState(() => localStorage.getItem(CHIAVE_PAGAMENTI) || "");
+function MetodiPagamento({ righe, scelta, scegli, conCentri, conGiorni, isMobile }) {
   const [chiusi, setChiusi] = useState([]);
   const modi = [["","Metodo"],...(conCentri?[["centro","Centro"]]:[]),...(conGiorni?[["giorno","Giornata"]]:[])];
   const modo = modi.some(m=>m[0]===scelta) ? scelta : "";
-  const scegli = m => { setScelta(m); setChiusi([]); try { localStorage.setItem(CHIAVE_PAGAMENTI, m); } catch (e) {} };
+  useEffect(() => setChiusi([]), [modo]);
   const { pagati, metodi, omaggi, gruppi, totale } = React.useMemo(() => {
     const pagati = righe.filter(r => r.metodo !== "omaggio");
     return { pagati, metodi:perMetodo(pagati), omaggi:sommaPagamenti(righe.filter(r => r.metodo === "omaggio")), totale:sommaPagamenti(pagati),
@@ -2651,6 +2663,27 @@ function MetodiPagamento({ righe, conCentri, conGiorni, isMobile }) {
         {omaggi.n > 0 && <div style={nota}>🎁 Omaggi, fuori dall'incasso: {fmt(omaggi.tot)} · {conta(omaggi.n)}</div>}
         {pagati.some(r => r.metodo === "contanti") && <div style={nota}>In cassa "Contanti" è già selezionato: se chi incassa non lo cambia, la vendita finisce qui anche se è stata pagata con carta o Satispay.</div>}
       </>}
+    </div>
+  );
+}
+
+/* Un raggruppamento solo, in cima al report, per articoli e pagamenti insieme.
+   Ogni riquadro tiene comunque i suoi tasti, per guardarlo in modo diverso. */
+function useScelta(chiave) {
+  const [v, setV] = useState(() => localStorage.getItem(chiave) || "");
+  return [v, m => { setV(m); try { localStorage.setItem(chiave, m); } catch (e) {} }];
+}
+function BarraGruppi({ gruppoArticoli, gruppoPagamenti, onScegli, conCentri, conGiorni }) {
+  const modi = [["","Niente"],...(conCentri?[["centro","Centro"]]:[]),...(conGiorni?[["giorno","Giornata"]]:[]),["metodo","Pagamento"]];
+  return (
+    <div data-barra-gruppi style={{background:"#1e293b",border:"1px solid #334155",borderRadius:10,padding:"10px 12px",marginBottom:14}}>
+      <div style={{fontSize:12,color:"#94a3b8",fontWeight:700,marginBottom:8}}>🗂 Raggruppa articoli e pagamenti per</div>
+      <div style={{display:"flex",gap:6,flexWrap:"wrap"}}>
+        {modi.map(([m,nome]) => {
+          const on = gruppoArticoli === m && gruppoPagamenti === (m === "metodo" ? "" : m);
+          return <button key={m} aria-pressed={on} onClick={()=>onScegli(m)} style={{background:on?"#dc2626":"#334155",border:"none",color:on?"#fff":"#e2e8f0",padding:"8px 14px",borderRadius:20,cursor:"pointer",fontSize:12,fontWeight:700,fontFamily:"inherit",whiteSpace:"nowrap"}}>{nome}</button>;
+        })}
+      </div>
     </div>
   );
 }
@@ -2726,8 +2759,16 @@ function PaginaReport({ dati: datiEvento, cassa, filtriReport, pagina, isMobile 
   const dati = limitato ? {...datiEvento, centri:centriLimite, tuttiCentri:datiEvento.centri, modoSemplice:centriLimite.length <= 1, limitato} : datiEvento;
   const { reportDay, setReportDay } = filtriReport;
   const { deleteAllOrders, deleteOrder, reportDays, ordersF, scopeO, scopeRev, totalRev,
-          pagamenti, prodottiVenduti, omaggi, omaggiVal, centriBreak, exportExcel, exportPDF,
+          pagamenti, articoliVenduti, omaggi, omaggiVal, centriBreak, exportExcel, exportPDF,
           filtroCentriJSX } = useReport(dati, filtriReport);
+  const conCentri = !dati.modoSemplice, conGiorni = reportDay === "all" && reportDays.length > 1;
+  const [sceltaArticoli, setGruppoArticoli] = useScelta(CHIAVE_GRUPPI);
+  const [sceltaPagamenti, setGruppoPagamenti] = useScelta(CHIAVE_PAGAMENTI);
+  // Un raggruppamento che ora non si può usare (es. giornata, con un giorno solo) vale come nessuno
+  const usabile = m => (m === "centro" && !conCentri) || (m === "giorno" && !conGiorni) ? "" : m;
+  const gruppoArticoli = usabile(sceltaArticoli), gruppoPagamenti = usabile(sceltaPagamenti);
+  const barraGruppiJSX = <BarraGruppi gruppoArticoli={gruppoArticoli} gruppoPagamenti={gruppoPagamenti} conCentri={conCentri} conGiorni={conGiorni}
+    onScegli={m => { setGruppoArticoli(m); setGruppoPagamenti(m === "metodo" ? "" : m); }} />;
   const ristampe = React.useMemo(() => {
     const per = {};
     datiEvento.registro.forEach(v => { if (v.tipo === "ristampa") per[v.chiave] = (per[v.chiave] || 0) + 1; });
@@ -2752,6 +2793,7 @@ function PaginaReport({ dati: datiEvento, cassa, filtriReport, pagina, isMobile 
         </select>
       </div>
       {filtroCentriJSX}
+      {barraGruppiJSX}
       {/* Stat cards */}
       <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10,marginBottom:14}}>
         {[[reportDay==="all"?"Incasso":"Giornata",fmt(scopeRev),scopeO.filter(o=>!isOmaggio(o)).length+" scontrini"],["Omaggi",fmt(omaggiVal),omaggi.length+" scontrini"],["Media",scopeO.filter(o=>!isOmaggio(o)).length?fmt(scopeRev/scopeO.filter(o=>!isOmaggio(o)).length):"€0.00","per scontrino"],[EVT.totaleLabel,fmt(totalRev),ordersF.length+" scontrini"]].map(([l,v,s])=>(
@@ -2762,7 +2804,7 @@ function PaginaReport({ dati: datiEvento, cassa, filtriReport, pagina, isMobile 
           </div>
         ))}
       </div>
-      <ProdottiVenduti prodotti={prodottiVenduti} conCentri={!dati.modoSemplice} isMobile />
+      <ProdottiVenduti articoli={articoliVenduti} scelta={gruppoArticoli} scegli={setGruppoArticoli} conCentri={conCentri} conGiorni={conGiorni} isMobile />
       {/* Incasso per centro di costo */}
       <div style={{background:"#1e293b",borderRadius:10,padding:"14px",border:"1px solid #334155",marginBottom:10}}>
         <div style={{fontSize:14,fontWeight:700,color:"#f8fafc",marginBottom:10}}>🏭 Incasso per centro di costo</div>
@@ -2776,7 +2818,7 @@ function PaginaReport({ dati: datiEvento, cassa, filtriReport, pagina, isMobile 
         ))}
       </div>
       <ControlloScontrini dati={datiEvento} giorno={reportDay} isMobile />
-      <MetodiPagamento righe={pagamenti} conCentri={!dati.modoSemplice} conGiorni={reportDay==="all" && reportDays.length>1} isMobile />
+      <MetodiPagamento righe={pagamenti} scelta={gruppoPagamenti} scegli={setGruppoPagamenti} conCentri={conCentri} conGiorni={conGiorni} isMobile />
       {/* Ultimi scontrini */}
       <div style={{background:"#1e293b",borderRadius:10,padding:"14px",border:"1px solid #334155",marginBottom:10}}>
         <div style={{fontSize:14,fontWeight:700,color:"#f8fafc",marginBottom:10}}>🧾 Scontrini {reportDay==="all"?"(ultimi 50)":"· "+reportDay}</div>
@@ -2823,6 +2865,7 @@ function PaginaReport({ dati: datiEvento, cassa, filtriReport, pagina, isMobile 
         </div>
       </div>
       {filtroCentriJSX}
+      {barraGruppiJSX}
       <div style={{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:16,marginBottom:24}}>
         {[[reportDay==="all"?"Incasso totale":"Incasso giornata",fmt(scopeRev),scopeO.filter(o=>!isOmaggio(o)).length+" scontrini"],["Omaggi",fmt(omaggiVal),omaggi.length+" scontrini"],["Scontrino medio",scopeO.filter(o=>!isOmaggio(o)).length?fmt(scopeRev/scopeO.filter(o=>!isOmaggio(o)).length):"€0.00","media"],[EVT.totaleLabel,fmt(totalRev),ordersF.length+" scontrini totali"]].map(([l,v,s])=>(
           <div key={l} style={{background:"#1e293b",borderRadius:12,padding:20,border:"1px solid #334155"}}>
@@ -2832,7 +2875,7 @@ function PaginaReport({ dati: datiEvento, cassa, filtriReport, pagina, isMobile 
           </div>
         ))}
       </div>
-      <ProdottiVenduti prodotti={prodottiVenduti} conCentri={!dati.modoSemplice} />
+      <ProdottiVenduti articoli={articoliVenduti} scelta={gruppoArticoli} scegli={setGruppoArticoli} conCentri={conCentri} conGiorni={conGiorni} />
       <div style={{background:"#1e293b",borderRadius:12,padding:20,border:"1px solid #334155",marginBottom:16}}>
         <h3 style={{fontSize:15,fontWeight:700,marginBottom:14,color:"#f8fafc"}}>🏭 Incasso per centro di costo</h3>
         {!centriBreak.length&&<p style={{color:"#64748b"}}>Nessun dato</p>}
@@ -2847,7 +2890,7 @@ function PaginaReport({ dati: datiEvento, cassa, filtriReport, pagina, isMobile 
         ))}
       </div>
       <ControlloScontrini dati={datiEvento} giorno={reportDay} />
-      <MetodiPagamento righe={pagamenti} conCentri={!dati.modoSemplice} conGiorni={reportDay==="all" && reportDays.length>1} />
+      <MetodiPagamento righe={pagamenti} scelta={gruppoPagamenti} scegli={setGruppoPagamenti} conCentri={conCentri} conGiorni={conGiorni} />
       <div style={{background:"#1e293b",borderRadius:12,padding:20,border:"1px solid #334155",marginBottom:16}}>
         <h3 style={{fontSize:15,fontWeight:700,marginBottom:14,color:"#f8fafc"}}>🧾 Scontrini {reportDay==="all"?"(ultimi 50)":"· "+reportDay}</h3>
         {!scopeO.length&&<p style={{color:"#64748b"}}>Nessun ordine</p>}
