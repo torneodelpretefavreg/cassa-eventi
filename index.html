@@ -2762,7 +2762,6 @@ function PaginaReport({ dati: datiEvento, cassa, filtriReport, pagina, isMobile 
           </div>
         ))}
       </div>
-      <MetodiPagamento righe={pagamenti} conCentri={!dati.modoSemplice} conGiorni={reportDay==="all" && reportDays.length>1} isMobile />
       <ProdottiVenduti prodotti={prodottiVenduti} conCentri={!dati.modoSemplice} isMobile />
       {/* Incasso per centro di costo */}
       <div style={{background:"#1e293b",borderRadius:10,padding:"14px",border:"1px solid #334155",marginBottom:10}}>
@@ -2777,6 +2776,7 @@ function PaginaReport({ dati: datiEvento, cassa, filtriReport, pagina, isMobile 
         ))}
       </div>
       <ControlloScontrini dati={datiEvento} giorno={reportDay} isMobile />
+      <MetodiPagamento righe={pagamenti} conCentri={!dati.modoSemplice} conGiorni={reportDay==="all" && reportDays.length>1} isMobile />
       {/* Ultimi scontrini */}
       <div style={{background:"#1e293b",borderRadius:10,padding:"14px",border:"1px solid #334155",marginBottom:10}}>
         <div style={{fontSize:14,fontWeight:700,color:"#f8fafc",marginBottom:10}}>🧾 Scontrini {reportDay==="all"?"(ultimi 50)":"· "+reportDay}</div>
@@ -2832,7 +2832,6 @@ function PaginaReport({ dati: datiEvento, cassa, filtriReport, pagina, isMobile 
           </div>
         ))}
       </div>
-      <MetodiPagamento righe={pagamenti} conCentri={!dati.modoSemplice} conGiorni={reportDay==="all" && reportDays.length>1} />
       <ProdottiVenduti prodotti={prodottiVenduti} conCentri={!dati.modoSemplice} />
       <div style={{background:"#1e293b",borderRadius:12,padding:20,border:"1px solid #334155",marginBottom:16}}>
         <h3 style={{fontSize:15,fontWeight:700,marginBottom:14,color:"#f8fafc"}}>🏭 Incasso per centro di costo</h3>
@@ -2848,6 +2847,7 @@ function PaginaReport({ dati: datiEvento, cassa, filtriReport, pagina, isMobile 
         ))}
       </div>
       <ControlloScontrini dati={datiEvento} giorno={reportDay} />
+      <MetodiPagamento righe={pagamenti} conCentri={!dati.modoSemplice} conGiorni={reportDay==="all" && reportDays.length>1} />
       <div style={{background:"#1e293b",borderRadius:12,padding:20,border:"1px solid #334155",marginBottom:16}}>
         <h3 style={{fontSize:15,fontWeight:700,marginBottom:14,color:"#f8fafc"}}>🧾 Scontrini {reportDay==="all"?"(ultimi 50)":"· "+reportDay}</h3>
         {!scopeO.length&&<p style={{color:"#64748b"}}>Nessun ordine</p>}
