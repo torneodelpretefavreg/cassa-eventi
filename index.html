@@ -976,9 +976,174 @@ function CartaAccesso({ carrelloPieno }) {
    scrivere il componente e registrarlo.
    ══════════════════════════════════════════════════════════════ */
 
+/* ── CODA D'INVIO ──
+   Senza rete Firebase tiene le scritture solo in memoria: chiudendo la pagina si
+   perderebbero. Qui ogni scrittura importante si salva prima sul dispositivo e si
+   toglie solo quando il database conferma. Le chiavi sono decise in partenza,
+   quindi rimandare due volte la stessa voce non crea doppioni.
+   voce = { id, tipo: vendita|comanda|registro, radice, at, agg:{ percorso: valore|null } } */
+const CHIAVE_CODA = "cassa_coda_invio";
+const CodaInvio = {
+  ascolta: new Set(), inVolo: new Set(), memoria: null,
+  leggi() {
+    if (this.memoria) return this.memoria; // il dispositivo non ha spazio per salvare
+    try { return JSON.parse(localStorage.getItem(CHIAVE_CODA) || "[]") || []; } catch (e) { return []; }
+  },
+  scrivi(voci) {
+    try { localStorage.setItem(CHIAVE_CODA, JSON.stringify(voci)); this.memoria = null; }
+    catch (e) { this.memoria = voci; }
+    this.ascolta.forEach(f => f());
+  },
+  aggiungi(tipo, agg) {
+    const voce = JSON.parse(JSON.stringify({ id:nuovaChiave(), tipo, radice:DB_ROOT, at:Date.now(), agg }));
+    let voci = [...this.leggi(), voce];
+    // Il registro non deve riempire il dispositivo se il database lo rifiuta
+    const reg = voci.filter(v => v.tipo === "registro");
+    if (reg.length > 500) { const via = new Set(reg.slice(0, reg.length - 500).map(v => v.id)); voci = voci.filter(v => !via.has(v.id)); }
+    this.scrivi(voci);
+    this.invia(voce);
+  },
+  togli(id) { this.scrivi(this.leggi().filter(v => v.id !== id)); },
+  segnaRifiuto(id) { this.scrivi(this.leggi().map(v => v.id === id ? {...v, rifiutata:true} : v)); },
+  // Dà false solo se manca la rete: chi rimanda in ordine deve fermarsi lì
+  async invia(voce, ripresa) {
+    if (!db || this.inVolo.has(voce.id)) return true;
+    this.inVolo.add(voce.id);
+    try {
+      let agg = voce.agg;
+      if (ripresa && voce.tipo === "comanda" && Date.now() - voce.at > 6*3600000) { this.togli(voce.id); return true; }
+      if (ripresa && voce.tipo === "vendita") {
+        // Forse era già arrivata e poi qualcuno l'ha annullata: non va riportata in vita
+        const tolte = new Set();
+        try {
+          const snap = await conLimite(db.ref(voce.radice + "/registro").once("value"), 10000);
+          Object.values(snap.val() || {}).forEach(v => { if (v.tipo === "annullo" || v.tipo === "modifica") tolte.add("orders/" + v.chiave); });
+        } catch (e) { if (!eRifiuto(e)) return false; } // senza rete si riprova più tardi
+        agg = Object.fromEntries(Object.entries(agg).filter(([k, v]) => v === null || !tolte.has(k)));
+      }
+      if (Object.keys(agg).length) await db.ref(voce.radice).update(agg);
+      this.togli(voce.id);
+      return true;
+    } catch (e) {
+      if (!eRifiuto(e)) return false;
+      this.rifiutata(voce);
+      return true;
+    } finally { this.inVolo.delete(voce.id); }
+  },
+  // Se il database non lascia cancellare, la vendita corretta deve arrivare comunque
+  rifiutata(voce) {
+    const nuovi = Object.entries(voce.agg).filter(([, v]) => v !== null);
+    if (nuovi.length === Object.keys(voce.agg).length) { this.segnaRifiuto(voce.id); return; }
+    this.scrivi(this.leggi().flatMap(v => v.id !== voce.id ? [v] : nuovi.length ? [{...v, id:v.id + "b", agg:Object.fromEntries(nuovi)}] : []));
+    const resta = this.leggi().find(v => v.id === voce.id + "b");
+    if (resta) this.invia(resta);
+    setTimeout(() => alert(nuovi.length
+      ? "Il nuovo scontrino è registrato, ma il database non ha permesso di togliere l'originale: ora ci sono tutti e due. Chiedi all'amministratore di annullarlo."
+      : "Il database non ha permesso di annullare lo scontrino: resta nel report."), 0);
+  },
+  // In ordine: una vendita e il suo annullamento devono arrivare in quest'ordine
+  async riprendi(avvio) {
+    if (this.inRipresa) return;
+    this.inRipresa = true;
+    try {
+      for (const v of this.leggi()) {
+        if (!avvio && v.tipo === "registro" && v.rifiutata) continue;
+        if (!await this.invia(v, true)) break;
+      }
+    } finally { this.inRipresa = false; }
+  },
+};
+const eRifiuto = e => /permission.denied/i.test(String(e && (e.code || "")) + " " + String(e && e.message || ""));
+const nuovaChiave = () => db ? db.ref().push().key : "L" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const numeroSc = n => String(n).padStart(4, "0");
+// Identifica uno scontrino anche quando due casse senza rete usano lo stesso numero
+const chiaveSc = o => o._key || (o.id + "|" + o.date).replace(/[.#$\[\]\/]/g, "-");
+
+function useCoda() {
+  const [voci, setVoci] = useState(() => CodaInvio.leggi());
+  useEffect(() => {
+    const cambia = () => setVoci(CodaInvio.leggi());
+    const altraScheda = e => { if (e.key === CHIAVE_CODA) cambia(); };
+    CodaInvio.ascolta.add(cambia);
+    window.addEventListener("storage", altraScheda);
+    CodaInvio.riprendi(true);
+    const t = setInterval(() => CodaInvio.riprendi(false), 60000);
+    const rete = db ? db.ref(".info/connected") : null;
+    const suRete = snap => { if (snap.val()) CodaInvio.riprendi(false); };
+    if (rete) rete.on("value", suRete);
+    return () => {
+      CodaInvio.ascolta.delete(cambia); window.removeEventListener("storage", altraScheda);
+      clearInterval(t); if (rete) rete.off("value", suRete);
+    };
+  }, []);
+  return React.useMemo(() => voci.filter(v => v.radice === DB_ROOT), [voci]);
+}
+
+/* ── REGISTRO DEGLI SCONTRINI ── ristampe, modifiche, annullamenti, azzeramenti */
+function annota(tipo, order, altro) {
+  const u = auth && auth.currentUser;
+  const voce = { tipo, at:Date.now(), data:new Date().toLocaleString("it-IT"),
+                 utente: u && u.email ? u.email.split("@")[0] : null,
+                 ...(order ? { numero:order.id, chiave:chiaveSc(order), totale:order.total || 0, pay:order.pay || null, cliente:order.table || null,
+                               articoli:(order.items || []).map(i => i.name + " x" + i.qty).join(", ") } : {}),
+                 ...altro };
+  CodaInvio.aggiungi("registro", { ["registro/" + nuovaChiave()]: voce });
+}
+
 /* ── DATI DELL'EVENTO ── */
 function useDatiEvento() {
-  const [orders, setOrders] = useState(() => { try { return JSON.parse(localStorage.getItem(EVENT_PREFIX+"orders")||"[]"); } catch{return[];} });
+  const [ordiniBase, setOrders] = useState(() => { try { return JSON.parse(localStorage.getItem(EVENT_PREFIX+"orders")||"[]"); } catch{return[];} });
+  const coda = useCoda();
+  // Agli scontrini del database si sommano quelli ancora in partenza da qui
+  const orders = React.useMemo(() => {
+    const vendite = coda.filter(v => v.tipo === "vendita");
+    if (!vendite.length) return ordiniBase;
+    const per = new Map(ordiniBase.map(o => [chiaveSc(o), o]));
+    vendite.forEach(v => Object.entries(v.agg).forEach(([p, o]) => {
+      const k = p.replace("orders/", "");
+      if (o) per.set(k, {...o, _key:k}); else per.delete(k);
+    }));
+    return [...per.values()].sort((a,b) => a.id-b.id);
+  }, [ordiniBase, coda]);
+
+  // Registra gli scontrini nuovi; se correggono un originale lo sostituiscono insieme
+  const registraVendite = (nuovi, originale) => {
+    if (db) {
+      const agg = {};
+      nuovi.forEach(({_key, ...r}) => { agg["orders/" + _key] = r; });
+      if (originale) agg["orders/" + chiaveSc(originale)] = null;
+      CodaInvio.aggiungi("vendita", agg);
+    } else {
+      const no = [...orders.filter(o => !originale || chiaveSc(o) !== chiaveSc(originale)), ...nuovi];
+      setOrders(no);
+      localStorage.setItem(EVENT_PREFIX+"orders", JSON.stringify(no));
+    }
+  };
+  const togliVendita = (order) => {
+    if (db && order._key) CodaInvio.aggiungi("vendita", { ["orders/" + order._key]: null });
+    else {
+      const no = orders.filter(o => chiaveSc(o) !== chiaveSc(order));
+      setOrders(no);
+      localStorage.setItem(EVENT_PREFIX+"orders", JSON.stringify(no));
+    }
+  };
+
+  const [registroDb, setRegistroDb] = useState({});
+  const [registroNegato, setRegistroNegato] = useState(false);
+  useEffect(() => {
+    if (!db) return;
+    const ref = db.ref(DB_ROOT+"/registro").limitToLast(2000);
+    const handler = snap => { setRegistroDb(snap.val() || {}); setRegistroNegato(false); };
+    ref.on("value", handler, () => setRegistroNegato(true));
+    return () => ref.off("value", handler);
+  }, []);
+  const registro = React.useMemo(() => {
+    const tutte = {...registroDb};
+    coda.filter(v => v.tipo === "registro").forEach(v => Object.entries(v.agg).forEach(([p, r]) => { tutte[p.replace("registro/", "")] = r; }));
+    return Object.entries(tutte).map(([k, v]) => ({...v, _key:k})).sort((a,b) => b.at-a.at);
+  }, [registroDb, coda]);
+  const registroLocale = !!db && (registroNegato || coda.some(v => v.tipo === "registro" && v.rifiutata));
+
   const [synced, setSynced] = useState(false);
   const [syncStatus, setSyncStatus] = useState("local"); // local | connected | error
 
@@ -1167,7 +1332,7 @@ function useDatiEvento() {
   // torna a mostrare le sole categorie, e lo scontrino non stampa il reparto.
   const modoSemplice = centri.length <= 1;
 
-  return { orders, setOrders, syncStatus, comande, menu, saveMenu, centri, saveCentri,
+  return { orders, setOrders, coda, registraVendite, togliVendita, registro, registroLocale, syncStatus, comande, menu, saveMenu, centri, saveCentri,
            CATEGORIE, rcptCfg, saveRcptCfg, resetRcptCfg, modoSemplice, pagine, savePagine };
 }
 
@@ -1177,10 +1342,24 @@ function useStampa(dati, view, setView) {
   const [lastR, setLastR]   = useState(null);
   const [rcptIdx, setRcptIdx] = useState(0);
   const [autoPrint, setAutoPrint] = useState(false);
+  const [stampe, setStampe] = useState({}); // chiave scontrino -> volte che è stato mandato in stampa
+  const contaRef = useRef({});
+
+  /* Da chiamare subito prima di ogni stampa. Dalla seconda volta lo scontrino porta
+     la scritta RISTAMPA: flushSync la fa comparire prima che parta window.print().
+     Le copie previste dal centro di costo valgono come una stampa sola. */
+  const segnaStampa = (r) => {
+    if (!r || !r.id) return; // lo scontrino di prova non conta
+    const k = chiaveSc(r), n = (contaRef.current[k] || 0) + 1;
+    contaRef.current = {...contaRef.current, [k]:n};
+    ReactDOM.flushSync(() => setStampe(contaRef.current));
+    if (n > 1) annota("ristampa", r, { volta:n - 1 });
+  };
+  const ristampa = r => Math.max(0, ((r && stampe[chiaveSc(r)]) || 0) - 1);
 
   useEffect(() => {
     if (autoPrint && view === "scontrino" && lastR) {
-      const t = setTimeout(() => { window.print(); setAutoPrint(false); }, 500);
+      const t = setTimeout(() => { segnaStampa(lastR[rcptIdx]); window.print(); setAutoPrint(false); }, 500);
       return () => clearTimeout(t);
     }
   }, [autoPrint, view, lastR, rcptIdx]);
@@ -1221,6 +1400,7 @@ function useStampa(dati, view, setView) {
   const printCurrent = (r) => {
     const membri = r && r.gruppo ? centri.filter(c => c.gruppo === r.gruppo) : [];
     const n = Math.max(1, copieGruppo(membri));
+    segnaStampa(r);
     const step = (c) => {
       try { window.print(); } catch (e) {}
       if (c + 1 < n) setTimeout(() => step(c + 1), 400);
@@ -1244,6 +1424,7 @@ function useStampa(dati, view, setView) {
     const step = (i) => {
       setRcptIdx(coda[i]);
       setTimeout(() => {
+        if (coda.indexOf(coda[i]) === i) segnaStampa(receipts[coda[i]]);
         try { window.print(); } catch (e) {}
         if (i + 1 < coda.length) setTimeout(() => step(i + 1), 400);
       }, 500); // attende il render del nuovo scontrino
@@ -1252,12 +1433,13 @@ function useStampa(dati, view, setView) {
   };
 
   return { lastR, setLastR, rcptIdx, setRcptIdx, setAutoPrint,
-           anteprimaScontrino, openDrawer, printCurrent, printAllReceipts };
+           anteprimaScontrino, openDrawer, printCurrent, printAllReceipts, ristampa };
 }
 
 /* ── CASSA ── */
 function useCassa(dati, stampa, setView, isMobile, paginaCassa) {
-  const { orders, setOrders, comande, menu, centri, CATEGORIE, rcptCfg, modoSemplice } = dati;
+  const { orders, registraVendite, comande, menu, centri, CATEGORIE, rcptCfg, modoSemplice } = dati;
+  const [inModifica, setInModifica] = useState(null); // scontrino che il prossimo incasso sostituirà
   const { setLastR, setRcptIdx, printAllReceipts } = stampa;
   const [cart, setCart]     = useState([]);
   const [cat, setCat]       = useState("Tutti");
@@ -1340,7 +1522,7 @@ function useCassa(dati, stampa, setView, isMobile, paginaCassa) {
     setVariantPick(null); setVariantSel([]);
   };
   const remItem = id => setCart(p=>{const e=p.find(i=>i.id===id);return e.qty===1?p.filter(i=>i.id!==id):p.map(i=>i.id===id?{...i,qty:i.qty-1}:i);});
-  const clearCart = ()=>{setCart([]);setDisc(0);setTable("");};
+  const clearCart = ()=>{setCart([]);setDisc(0);setTable("");setInModifica(null);};
 
   const checkout = () => {
     if (!cart.length) return;
@@ -1354,6 +1536,9 @@ function useCassa(dati, stampa, setView, isMobile, paginaCassa) {
       return;
     }
     if (processing) return;          // evita doppio tap / doppio incasso
+    // L'originale potrebbe essere stato annullato o corretto da un'altra cassa
+    const originale = inModifica && orders.some(o => chiaveSc(o) === chiaveSc(inModifica)) ? inModifica : null;
+    if (inModifica && !originale && !window.confirm("Lo scontrino N." + numeroSc(inModifica.id) + " non c'è più: forse è stato modificato o annullato da un'altra cassa. Registrare questo ordine come nuovo?")) return;
     setProcessing(true);
 
     const now = new Date().toLocaleString("it-IT");
@@ -1396,14 +1581,14 @@ function useCassa(dati, stampa, setView, isMobile, paginaCassa) {
       const makeReceipt = (items, centro, gruppo) => {
         const sub  = items.reduce((s,i)=>s+i.price*i.qty,0);
         const dAmt = sub*(disc/100);
-        return { id: n++, date: now, items, subtotal: sub, disc, discAmt: dAmt, total: sub - dAmt, pay, table: clienteFinale, centro, gruppo };
+        return { ...(db ? { _key:nuovaChiave() } : {}), id: n++, date: now, items, subtotal: sub, disc, discAmt: dAmt, total: sub - dAmt, pay, table: clienteFinale, centro, gruppo };
       };
       gruppi.forEach(g => receipts.push(makeReceipt(g.items, g.centro, g.gruppo)));
 
       // COMANDE per la cucina — la PIZZA va su una comanda separata rispetto a cibo/fritti
       const pushComanda = (items, centro, receiptId) => {
         if (!items.length || !db) return;
-        db.ref(DB_ROOT+"/comande").push({
+        CodaInvio.aggiungi("comanda", { ["comande/" + nuovaChiave()]: {
           id: receiptId,
           date: now,
           cliente: clienteFinale,
@@ -1411,7 +1596,7 @@ function useCassa(dati, stampa, setView, isMobile, paginaCassa) {
           items: items.map((it, idx) => ({ uid: idx, name: it.name, variant: it.variant || null, note: it.note || null, qty: it.qty, done: false })),
           stato: "attesa",
           evasa: false,
-        });
+        } });
       };
       // Una comanda per ogni stazione di preparazione: i centri che condividono
       // la stessa stazione (es. cibo e fritti in cucina) finiscono sulla stessa.
@@ -1430,19 +1615,10 @@ function useCassa(dati, stampa, setView, isMobile, paginaCassa) {
       rcptN = n;
       localStorage.setItem(EVENT_PREFIX+"rcpt_n", rcptN);
 
-      receipts.forEach(r => {
-        if (db) {
-          db.ref(DB_ROOT+"/orders").push(r).catch(()=>{
-            const no=[...orders,...receipts];
-            setOrders(no);
-            localStorage.setItem(EVENT_PREFIX+"orders",JSON.stringify(no));
-          });
-        } else {
-          const no=[...orders,...receipts];
-          setOrders(no);
-          localStorage.setItem(EVENT_PREFIX+"orders",JSON.stringify(no));
-        }
-      });
+      registraVendite(receipts, originale);
+      if (originale) annota("modifica", originale, {
+        nuovi: receipts.map(r => r.id), nuovoTotale: receipts.reduce((t,r) => t + r.total, 0),
+        nuoviArticoli: cart.map(i => i.name + " x" + i.qty).join(", ") });
 
       setLastR(receipts);
       setRcptIdx(0);
@@ -1478,20 +1654,13 @@ function useCassa(dati, stampa, setView, isMobile, paginaCassa) {
   };
 
   const editOrder = (order) => {
-    if (!window.confirm("Modificare lo scontrino N." + String(order.id).padStart(4,"0") + "? Verrà riaperto nel carrello e lo scontrino originale sarà eliminato.")) return;
+    if (!window.confirm("Modificare lo scontrino N." + String(order.id).padStart(4,"0") + "? Si riapre nel carrello. L'originale resta valido finché non incassi quello corretto." + (cart.length ? "\n\nAttenzione: l'ordine che hai adesso nel carrello verrà tolto." : ""))) return;
     // Load items into cart
     setCart(order.items.map(i => ({...i})));
     setDisc(order.disc || 0);
     setTable(order.table || "");
     setPay(order.pay || "contanti");
-    // Delete original
-    if (db && order._key) {
-      db.ref(DB_ROOT+"/orders/" + order._key).remove();
-    } else {
-      const no = orders.filter(o => o.id !== order.id);
-      setOrders(no);
-      localStorage.setItem(EVENT_PREFIX+"orders", JSON.stringify(no));
-    }
+    setInModifica(order);
     setView(isMobile ? "carrello" : "cassa");
   };
 
@@ -1573,7 +1742,7 @@ function useCassa(dati, stampa, setView, isMobile, paginaCassa) {
            table, setTable, flash, variantPick, setVariantPick, variantSel, setVariantSel,
            noteItem, setNoteItem, noteText, setNoteText, subtotal, discAmt, total, cartCount,
            addItem, confirmNote, toggleVariant, confirmVariants, remItem, clearCart, checkout,
-           editOrder, catsConArticoli, centriConArticoli, centroSelezionato, sottoCategorie,
+           editOrder, inModifica, catsConArticoli, centriConArticoli, centroSelezionato, sottoCategorie,
            filtered, gruppiGriglia };
 }
 
@@ -1907,7 +2076,7 @@ function PaginaScontrino({ dati, stampa, setView, isMobile }) {
         </div>
       )}
       <div id="receipt-print" style={{background:"#fff",color:"#000",width:"100%",maxWidth:320,padding:20,borderRadius:8,fontFamily:"'JetBrains Mono','Courier New',monospace",fontSize:rcptCfg.fontBase,fontWeight:700}}>
-        <ReceiptBody r={r} cfg={rcptCfg} />
+        <ReceiptBody r={r} cfg={rcptCfg} ristampa={stampa.ristampa(r)} />
       </div>
       <div style={{display:"flex",gap:10,marginTop:16,width:"100%",maxWidth:320}}>
         <button onClick={()=>printCurrent(r)} style={{flex:1,background:"#1e293b",border:"1px solid #334155",color:"#e2e8f0",padding:"13px",borderRadius:10,cursor:"pointer",fontFamily:"inherit",fontSize:14,fontWeight:700}}>🖨 Stampa</button>
@@ -1931,7 +2100,7 @@ function PaginaScontrino({ dati, stampa, setView, isMobile }) {
         </div>
       )}
       <div id="receipt-print" style={{background:"#fff",color:"#000",width:280,padding:20,borderRadius:4,boxShadow:"0 8px 40px rgba(0,0,0,0.5)",fontFamily:"'JetBrains Mono','Courier New',monospace",fontSize:rcptCfg.fontBase,fontWeight:700}}>
-        <ReceiptBody r={r} cfg={rcptCfg} />
+        <ReceiptBody r={r} cfg={rcptCfg} ristampa={stampa.ristampa(r)} />
       </div>
       <div style={{display:"flex",gap:12,marginTop:24,flexWrap:"wrap",justifyContent:"center"}}>
         <button onClick={()=>printCurrent(r)} style={{background:"#1e293b",border:"1px solid #334155",color:"#e2e8f0",padding:"10px 24px",borderRadius:8,cursor:"pointer",fontFamily:"inherit",fontSize:14}}>🖨 Stampa</button>
@@ -1946,14 +2115,16 @@ function PaginaScontrino({ dati, stampa, setView, isMobile }) {
 
 /* ── CALCOLI DEL REPORT ── */
 function useReport(dati, filtri) {
-  const { orders, setOrders, centri, modoSemplice } = dati;
+  const { orders, setOrders, coda, togliVendita, centri, modoSemplice } = dati;
   const { reportDay, reportCentri, setReportCentri } = filtri;
   const limitato = !!dati.limitato;
   // Il centro di un articolo si cerca sempre tra tutti: tra i soli centri del report
   // un articolo altrui finirebbe nel primo della lista
   const tuttiCentri = dati.tuttiCentri || centri;
   const deleteAllOrders = () => {
+    if (coda.some(v => v.tipo === "vendita")) { alert("Ci sono vendite non ancora inviate al database. Aspetta che siano partite, poi riprova."); return; }
     if (!window.confirm("Eliminare tutti i dati? Non si può annullare.")) return;
+    annota("azzeramento", null, { scontrini:orders.length, totale:orders.reduce((t,o) => t + (isOmaggio(o) ? 0 : o.total || 0), 0) });
     if (db) { db.ref(DB_ROOT+"/orders").remove(); }
     setOrders([]);
     localStorage.removeItem(EVENT_PREFIX+"orders");
@@ -1961,13 +2132,8 @@ function useReport(dati, filtri) {
 
   const deleteOrder = (order) => {
     if (!window.confirm("Annullare lo scontrino N." + String(order.id).padStart(4,"0") + "?")) return;
-    if (db && order._key) {
-      db.ref(DB_ROOT+"/orders/" + order._key).remove();
-    } else {
-      const no = orders.filter(o => o.id !== order.id);
-      setOrders(no);
-      localStorage.setItem(EVENT_PREFIX+"orders", JSON.stringify(no));
-    }
+    togliVendita(order);
+    annota("annullo", order);
   };
 
   const today = giornoDi(new Date().toLocaleDateString("it-IT"));
@@ -2376,6 +2542,68 @@ function ProdottiVenduti({ prodotti, conCentri, isMobile }) {
 }
 
 /* ── PAGINA REPORT ── */
+const VOCI_REGISTRO = {
+  ristampa:    { icona:"🖨", testo:v => "N. " + numeroSc(v.numero) + " ristampato (" + v.volta + "ª volta)" },
+  modifica:    { icona:"✏️", testo:v => "N. " + numeroSc(v.numero) + " sostituito dal N. " + (v.nuovi || []).map(numeroSc).join(", ") },
+  annullo:     { icona:"🗑", testo:v => "N. " + numeroSc(v.numero) + " annullato" },
+  azzeramento: { icona:"⚠️", testo:v => "Dati azzerati: " + v.scontrini + " scontrini" },
+};
+
+/* Ristampe, modifiche, annullamenti e buchi nella numerazione della giornata scelta */
+function ControlloScontrini({ dati, giorno, isMobile }) {
+  const { orders, registro, registroLocale } = dati;
+  const [filtro, setFiltro] = useState("");
+  const [quante, setQuante] = useState(20);
+  const voci = React.useMemo(() => registro.filter(v => VOCI_REGISTRO[v.tipo] && (giorno === "all" || giornoDi(v.data) === giorno)), [registro, giorno]);
+  const viste = voci.filter(v => !filtro || v.tipo === filtro);
+  const conta = t => voci.filter(v => v.tipo === t).length;
+
+  // Numeri che mancano tra il primo e l'ultimo scontrino e che il registro non spiega
+  const mancanti = React.useMemo(() => {
+    const ids = orders.filter(o => giorno === "all" || giornoDi(o.date) === giorno).map(o => o.id).filter(n => n > 0);
+    if (!ids.length) return [];
+    const ok = new Set(orders.map(o => o.id));
+    registro.forEach(v => { if (v.tipo === "annullo" || v.tipo === "modifica") ok.add(v.numero); });
+    const da = ids.reduce((a,b) => Math.min(a,b)), a = ids.reduce((x,y) => Math.max(x,y)), out = [];
+    if (a - da > 50000) return [];
+    for (let n = da; n <= a; n++) if (!ok.has(n)) out.push(n);
+    return out;
+  }, [orders, registro, giorno]);
+
+  const pillola = on => ({ background:on?"#dc2626":"#334155", border:"none", color:on?"#fff":"#e2e8f0", padding:"7px 12px", borderRadius:20, cursor:"pointer", fontSize:12, fontWeight:700, fontFamily:"inherit" });
+  const nota = { color:"#94a3b8", fontSize:12, lineHeight:1.5 };
+  return (
+    <div style={{background:"#1e293b",borderRadius:isMobile?10:12,padding:isMobile?14:20,border:"1px solid #334155",marginBottom:isMobile?10:16}}>
+      <h3 style={{fontSize:isMobile?14:15,fontWeight:700,marginBottom:10,color:"#f8fafc"}}>🔍 Controllo scontrini</h3>
+      {registroLocale && <div role="status" style={{background:"#7f1d1d",color:"#fff",borderRadius:8,padding:"8px 12px",fontSize:12,lineHeight:1.5,marginBottom:10}}>
+        Il database non accetta il registro: vedi solo quello che è successo su questo dispositivo. Le vendite non c'entrano e si salvano normalmente.
+      </div>}
+      <div style={{display:"flex",gap:6,flexWrap:"wrap",marginBottom:8}}>
+        {[["","Tutto",voci.length],["ristampa","Ristampe",conta("ristampa")],["modifica","Modifiche",conta("modifica")],["annullo","Annullati",conta("annullo")]].map(([t,nome,n]) =>
+          <button key={t} aria-pressed={filtro===t} onClick={()=>{setFiltro(t);setQuante(20);}} style={pillola(filtro===t)}>{nome} {n}</button>)}
+      </div>
+      {!viste.length && <div style={{...nota,padding:"6px 0"}}>Niente da segnalare. Il registro parte dal 28/12/2026: prima ristampe e annullamenti non venivano annotati.</div>}
+      {viste.slice(0,quante).map(v => (
+        <div key={v._key} style={{display:"flex",gap:10,padding:"8px 0",borderBottom:"1px solid #334155",fontSize:13,alignItems:"flex-start"}}>
+          <span>{VOCI_REGISTRO[v.tipo].icona}</span>
+          <div style={{flex:1,minWidth:0}}>
+            <div style={{fontWeight:700}}>{VOCI_REGISTRO[v.tipo].testo(v)}</div>
+            <div style={{...nota,overflowWrap:"anywhere"}}>{[v.data, v.utente, v.cliente].filter(Boolean).join(" · ")}</div>
+            {v.articoli && <div style={{...nota,overflowWrap:"anywhere"}}>{v.articoli}{v.tipo==="modifica" && v.nuoviArticoli ? " → " + v.nuoviArticoli : ""}</div>}
+          </div>
+          <span style={{fontWeight:700,whiteSpace:"nowrap"}}>{fmt(v.totale||0)}{v.tipo==="modifica" ? " → " + fmt(v.nuovoTotale||0) : ""}</span>
+        </div>
+      ))}
+      {viste.length > quante && <button onClick={()=>setQuante(quante+50)} style={{...pillola(false),marginTop:10}}>Mostra altri</button>}
+      {mancanti.length > 0 && <div style={{marginTop:12}}>
+        <div style={{fontSize:13,fontWeight:700,color:"#fbbf24"}}>Numeri mancanti: {mancanti.length}</div>
+        <div style={{fontSize:13,lineHeight:1.6,overflowWrap:"anywhere"}}>{mancanti.slice(0,60).map(numeroSc).join(", ")}{mancanti.length>60 ? " e altri " + (mancanti.length-60) : ""}</div>
+        <div style={nota}>Scontrini annullati o modificati prima del registro, vendite mai arrivate, oppure numeri saltati per la rete lenta. Se hai la carta con uno di questi numeri, quella vendita manca dal report.</div>
+      </div>}
+    </div>
+  );
+}
+
 function PaginaReport({ dati: datiEvento, cassa, filtriReport, pagina, isMobile }) {
   const { editOrder } = cassa;
   // Un report può contare solo alcuni centri (es. solo il bar)
@@ -2386,6 +2614,12 @@ function PaginaReport({ dati: datiEvento, cassa, filtriReport, pagina, isMobile 
   const { deleteAllOrders, deleteOrder, reportDays, ordersF, scopeO, scopeRev, totalRev,
           payBreak, prodottiVenduti, omaggi, omaggiVal, centriBreak, exportExcel, exportPDF,
           filtroCentriJSX } = useReport(dati, filtriReport);
+  const ristampe = React.useMemo(() => {
+    const per = {};
+    datiEvento.registro.forEach(v => { if (v.tipo === "ristampa") per[v.chiave] = (per[v.chiave] || 0) + 1; });
+    return per;
+  }, [datiEvento.registro]);
+  const segnoRistampa = o => { const n = ristampe[chiaveSc(o._orig || o)]; return n ? <div style={{color:"#fbbf24",fontSize:11,fontWeight:700}}>🖨 Ristampato {n} {n===1?"volta":"volte"}</div> : null; };
 
   if (isMobile) return (
     <div style={{flex:1,overflowY:"auto",padding:"12px 10px"}}>
@@ -2427,17 +2661,19 @@ function PaginaReport({ dati: datiEvento, cassa, filtriReport, pagina, isMobile 
           </div>
         ))}
       </div>
+      <ControlloScontrini dati={datiEvento} giorno={reportDay} isMobile />
       {/* Ultimi scontrini */}
       <div style={{background:"#1e293b",borderRadius:10,padding:"14px",border:"1px solid #334155",marginBottom:10}}>
         <div style={{fontSize:14,fontWeight:700,color:"#f8fafc",marginBottom:10}}>🧾 Scontrini {reportDay==="all"?"(ultimi 50)":"· "+reportDay}</div>
         {!scopeO.length&&<div style={{color:"#64748b",fontSize:13}}>Nessun ordine</div>}
         {[...scopeO].reverse().slice(0,reportDay==="all"?50:99999).map(o=>(
-          <div key={o.id} style={{padding:"8px 0",borderBottom:"1px solid #334155"}}>
+          <div key={chiaveSc(o)} style={{padding:"8px 0",borderBottom:"1px solid #334155"}}>
             <div style={{display:"flex",alignItems:"center",gap:8}}>
               <span style={{color:"#64748b",fontSize:11}}>{String(o.id).padStart(4,"0")}</span>
               <div style={{flex:1}}>
                 <div style={{fontSize:12,color:"#e2e8f0"}}>{o.date}</div>
                 <div style={{fontSize:11,color:"#64748b",textTransform:"capitalize"}}>{o.pay} {o.table?"· "+o.table:""}</div>
+                {segnoRistampa(o)}
               </div>
               <span style={{fontWeight:900,color:"#4ade80",fontSize:14}}>{fmt(o.total)}</span>
             </div>
@@ -2508,6 +2744,7 @@ function PaginaReport({ dati: datiEvento, cassa, filtriReport, pagina, isMobile 
           </div>
         ))}
       </div>
+      <ControlloScontrini dati={datiEvento} giorno={reportDay} />
       <div style={{background:"#1e293b",borderRadius:12,padding:20,border:"1px solid #334155",marginBottom:16}}>
         <h3 style={{fontSize:15,fontWeight:700,marginBottom:14,color:"#f8fafc"}}>🧾 Scontrini {reportDay==="all"?"(ultimi 50)":"· "+reportDay}</h3>
         {!scopeO.length&&<p style={{color:"#64748b"}}>Nessun ordine</p>}
@@ -2516,9 +2753,9 @@ function PaginaReport({ dati: datiEvento, cassa, filtriReport, pagina, isMobile 
             <span>#</span><span>Data</span><span>Tavolo</span><span>Art.</span><span>Pagamento</span><span>Totale</span><span>Azioni</span>
           </div>
           {[...scopeO].reverse().slice(0,reportDay==="all"?50:99999).map(o=>(
-            <div key={o.id} style={{display:"grid",gridTemplateColumns:"50px 1fr 80px 40px 90px 80px 80px",gap:8,padding:"8px 0",borderBottom:"1px solid #1e293b",alignItems:"center",fontSize:13}}>
+            <div key={chiaveSc(o)} style={{display:"grid",gridTemplateColumns:"50px 1fr 80px 40px 90px 80px 80px",gap:8,padding:"8px 0",borderBottom:"1px solid #1e293b",alignItems:"center",fontSize:13}}>
               <span style={{color:"#64748b"}}>{String(o.id).padStart(4,"0")}</span>
-              <span style={{fontSize:12,color:"#94a3b8"}}>{o.date}</span>
+              <span style={{fontSize:12,color:"#94a3b8"}}>{o.date}{segnoRistampa(o)}</span>
               <span>{o.table||"—"}</span>
               <span>{o.items.reduce((s,i)=>s+i.qty,0)}</span>
               <span style={{textTransform:"capitalize",color:"#38bdf8"}}>{o.pay}</span>
@@ -2750,6 +2987,37 @@ function CartaAggiornamento({ agg }) {
   );
 }
 
+function AvvisoModifica({ cassa }) {
+  const o = cassa.inModifica;
+  if (!o) return null;
+  return (
+    <div role="status" style={{background:"#b45309",color:"#fff",padding:"8px 14px",display:"flex",alignItems:"center",justifyContent:"center",gap:12,flexShrink:0,fontSize:13,lineHeight:1.35}}>
+      <span><b>Stai correggendo lo scontrino N. {numeroSc(o.id)}.</b> L'originale vale finché non incassi.</span>
+      <button onClick={cassa.clearCart} disabled={cassa.processing} style={{background:"#fff",border:"none",color:"#92400e",padding:"9px 14px",borderRadius:8,cursor:"pointer",fontFamily:"inherit",fontSize:13,fontWeight:800,flexShrink:0}}>Lascia com'era</button>
+    </div>
+  );
+}
+
+/* Vendite ancora sul dispositivo. Si mostra solo se l'attesa dura, non a ogni incasso */
+function AvvisoCoda({ coda }) {
+  const vendite = coda.filter(v => v.tipo === "vendita");
+  const attesa = vendite.length > 0;
+  const [lunga, setLunga] = useState(false);
+  useEffect(() => {
+    if (!attesa) { setLunga(false); return; }
+    const t = setTimeout(() => setLunga(true), 6000);
+    return () => clearTimeout(t);
+  }, [attesa]);
+  if (!db || !attesa || !lunga) return null;
+  const n = vendite.length;
+  return (
+    <div role="status" style={{background:"#7f1d1d",color:"#fff",padding:"8px 14px",textAlign:"center",flexShrink:0,fontSize:13,lineHeight:1.35}}>
+      <b>{n === 1 ? "1 operazione salvata qui, non ancora inviata." : n + " operazioni salvate qui, non ancora inviate."}</b>{" "}
+      {vendite.some(v => v.rifiutata) ? "Il database le ha rifiutate: esci e rientra con il tuo account." : "Partono da sole quando torna internet: puoi continuare a incassare."}
+    </div>
+  );
+}
+
 /* ── GUSCIO DEL PROGRAMMA ── */
 function POS({ theme, toggleTheme, apriEventi }) {
   const [view, setView]     = useState("cassa"); // cassa | carrello | scontrino | report | impostazioni
@@ -2811,7 +3079,7 @@ function POS({ theme, toggleTheme, apriEventi }) {
   const { openDrawer } = stampa;
   const { flash } = cassa;
   // Ricaricare perderebbe il carrello o gli scontrini ancora in stampa
-  const agg = useAggiornamento(cassa.cart.length > 0 || cassa.processing || view === "scontrino");
+  const agg = useAggiornamento(cassa.cart.length > 0 || cassa.processing || !!cassa.inModifica || view === "scontrino");
 
   const Componente = pagina.tipo === "scontrino" ? PaginaScontrino : TIPI_PAGINA[pagina.tipo].Componente;
   const contenutoPagina = (
@@ -2855,6 +3123,8 @@ function POS({ theme, toggleTheme, apriEventi }) {
       </div>}
 
       <AvvisoAggiornamento agg={agg} />
+      <AvvisoCoda coda={dati.coda} />
+      <AvvisoModifica cassa={cassa} />
       {contenutoPagina}
     </div>
   );
@@ -2888,6 +3158,8 @@ function POS({ theme, toggleTheme, apriEventi }) {
       {flash&&<div style={{position:"fixed",top:70,left:"50%",transform:"translateX(-50%)",background:"#22c55e",color:"#fff",padding:"8px 24px",borderRadius:20,fontWeight:700,zIndex:999,fontSize:14,pointerEvents:"none"}}>{flash}</div>}
 
       <AvvisoAggiornamento agg={agg} />
+      <AvvisoCoda coda={dati.coda} />
+      <AvvisoModifica cassa={cassa} />
       {contenutoPagina}
     </div>
   );
@@ -3894,7 +4166,7 @@ function ArticoliManager({ menu, saveMenu, centri, saveCentri, isMobile }) {
 /* ═══ CORPO DELLO SCONTRINO ═══
    Un solo componente per mobile e desktop: tutto ciò che viene stampato dipende
    da cfg, quindi si cambia dalle Impostazioni senza toccare il codice. */
-function ReceiptBody({ r, cfg }) {
+function ReceiptBody({ r, cfg, ristampa }) {
   const F  = parseInt(cfg.fontBase) || 12;
   const Fs = Math.max(8, F - 1);
   const Fx = Math.max(9, F - 2);
@@ -3903,6 +4175,7 @@ function ReceiptBody({ r, cfg }) {
   const vuote = Math.max(0, Math.min(10, parseInt(cfg.righeVuote) || 0));
   return (
     <React.Fragment>
+      {ristampa > 0 && <div style={{textAlign:"center",fontSize:F+4,fontWeight:900,border:"2px solid #000",padding:"3px 0",marginBottom:6}}>RISTAMPA {ristampa}</div>}
       <div style={{textAlign:"center",fontSize:F+4,fontWeight:900}}>{cfg.intestazione}</div>
       {cfg.mostraCentro && r.centro && (
         <div style={{textAlign:"center",fontSize:F+1,fontWeight:900,letterSpacing:2,marginTop:2}}>{r.centro}</div>
