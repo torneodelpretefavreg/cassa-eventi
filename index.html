@@ -2113,6 +2113,25 @@ function PaginaScontrino({ dati, stampa, setView, isMobile }) {
   );
 }
 
+/* ── INCASSI PER METODO DI PAGAMENTO ──
+   Ogni riga è la parte di uno scontrino che spetta a un centro. Da qui escono
+   l'elenco per metodo e i raggruppamenti, uguali in pagina, Excel e PDF. */
+const metodoDi = o => String((o && o.pay) || "").trim().toLowerCase() || "non specificato";
+const iconaMetodo = m => (PAGAMENTI.find(p => p[0] === m) || [m, "❔"])[1];
+const nomeMetodo = m => m.charAt(0).toUpperCase() + m.slice(1);
+const ordineMetodo = m => { const i = PAGAMENTI.findIndex(p => p[0] === m); return i < 0 ? 99 : i; };
+const sommaPagamenti = righe => ({ tot:righe.reduce((t,r)=>t+r.tot, 0), n:new Set(righe.map(r=>r.scontrino)).size });
+const gruppiPagamenti = (righe, chiave) => {
+  const per = new Map();
+  righe.forEach(r => { if (!per.has(r[chiave])) per.set(r[chiave], []); per.get(r[chiave]).push(r); });
+  return [...per].map(([nome, rr]) => ({ nome, righe:rr, ...sommaPagamenti(rr) }));
+};
+const perMetodo = righe => gruppiPagamenti(righe, "metodo")
+  .sort((a,b) => ordineMetodo(a.nome)-ordineMetodo(b.nome) || a.nome.localeCompare(b.nome));
+const dataInNumero = g => { const p = String(g).split("/"); return (+p[2]||0)*10000 + (+p[1]||0)*100 + (+p[0]||0); };
+const perCentroPagamento = righe => gruppiPagamenti(righe, "centro").sort((a,b) => b.tot-a.tot);
+const perGiornoPagamento = righe => gruppiPagamenti(righe, "giorno").sort((a,b) => dataInNumero(b.nome)-dataInNumero(a.nome));
+
 /* ── CALCOLI DEL REPORT ── */
 function useReport(dati, filtri) {
   const { orders, setOrders, coda, togliVendita, centri, modoSemplice } = dati;
@@ -2179,11 +2198,10 @@ function useReport(dati, filtri) {
     return Object.keys(set).sort((a,b) => key(b) - key(a));
   }, [orders, today]);
 
-  const { scopeO, scopeRev, totalRev, payBreak, topItems, omaggi, omaggiVal, centriBreak } = React.useMemo(() => {
+  const { scopeO, scopeRev, totalRev, topItems, omaggi, omaggiVal, centriBreak } = React.useMemo(() => {
     const inScope = reportDay==="all" ? ordersF : ordersF.filter(o=>giornoDi(o.date) === reportDay);
     const _scopeRev = inScope.filter(o=>!isOmaggio(o)).reduce((s,o)=>s+(o.total||0),0);
     const _totalRev = ordersF.filter(o=>!isOmaggio(o)).reduce((s,o)=>s+(o.total||0),0);
-    const _payBreak = inScope.reduce((a,o)=>{a[o.pay]=(a[o.pay]||0)+(o.total||0);return a;},{});
     const _omaggi   = inScope.filter(isOmaggio);
     const _omaggiVal= _omaggi.reduce((s,o)=>s+(o.total||0),0);
     const _topItems = Object.entries(
@@ -2207,7 +2225,7 @@ function useReport(dati, filtri) {
       });
     });
     const _centri = Object.entries(_centriBreak).sort((a,b)=>b[1].tot-a[1].tot);
-    return { scopeO:inScope, scopeRev:_scopeRev, totalRev:_totalRev, payBreak:_payBreak, topItems:_topItems, omaggi:_omaggi, omaggiVal:_omaggiVal, centriBreak:_centri };
+    return { scopeO:inScope, scopeRev:_scopeRev, totalRev:_totalRev, topItems:_topItems, omaggi:_omaggi, omaggiVal:_omaggiVal, centriBreak:_centri };
   }, [ordersF, reportDay, tuttiCentri]);
 
   /* Tutti i prodotti venduti, con pezzi e incasso al netto degli sconti.
@@ -2228,6 +2246,31 @@ function useReport(dati, filtri) {
     });
     return Object.values(per).sort((a,b) => b.qty-a.qty || b.tot-a.tot || b.omaggio-a.omaggio);
   }, [scopeO, tuttiCentri]);
+
+  const pagamenti = React.useMemo(() => {
+    const out = [];
+    scopeO.forEach((o, k) => {
+      const items = o.items || [], lordo = items.reduce((s,i)=>s+(i.price||0)*(i.qty||0), 0);
+      const base = { scontrino:k, metodo:metodoDi(o), giorno:giornoDi(o.date) || "Senza data" };
+      if (!lordo) { out.push({ ...base, centro:"Senza centro", tot:o.total||0 }); return; }
+      const per = {};
+      items.forEach(i => {
+        const c = centroDi(tuttiCentri, i.cat), nome = c ? etichetta(c) : "Senza centro";
+        per[nome] = (per[nome]||0) + (i.price||0)*(i.qty||0)*(o.total||0)/lordo;
+      });
+      Object.entries(per).forEach(([centro, tot]) => out.push({ ...base, centro, tot }));
+    });
+    return out;
+  }, [scopeO, tuttiCentri]);
+  const pagati = React.useMemo(() => pagamenti.filter(r => r.metodo !== "omaggio"), [pagamenti]);
+  // Tabella "centro (o giornata) × metodo" per Excel e PDF, solo se ci sono più gruppi
+  const tabellePagamenti = () => {
+    const metodi = perMetodo(pagati).map(m => m.nome);
+    const tabella = (titolo, prima, gruppi) => gruppi.length > 1 && ({ titolo, testata:[prima, ...metodi.map(nomeMetodo), "Totale"],
+      righe:gruppi.map(g => [g.nome, ...metodi.map(m => sommaPagamenti(g.righe.filter(r => r.metodo === m)).tot), g.tot]) });
+    return [tabella("Pagamenti per centro di costo", "Centro", perCentroPagamento(pagati)),
+            tabella("Pagamenti per giornata", "Giornata", perGiornoPagamento(pagati))].filter(Boolean);
+  };
 
   // Nel nome del file finiscono evento e centri scelti (es. report_festival_19-09-2026_CALCIO-VARCO.xlsx)
   const suffissoFile = () => centriSel.length
@@ -2257,8 +2300,11 @@ function useReport(dati, filtri) {
       ["Scontrini totali " + EVT.nomeLungo,   ordersF.length],
       [],
       ["METODI DI PAGAMENTO"],
-      ["Metodo", "Totale (€)"],
-      ...Object.entries(payBreak).map(([m,v]) => [m, Number(v.toFixed(2))]),
+      ["Metodo", "Totale (€)", "Scontrini", "% incasso"],
+      ...perMetodo(pagamenti).map(m => [nomeMetodo(m.nome), Number(m.tot.toFixed(2)), m.n,
+        m.nome === "omaggio" ? "fuori incasso" : scopeRev ? Number((m.tot/scopeRev*100).toFixed(1)) : 0]),
+      ...tabellePagamenti().flatMap(t => [[], [t.titolo.toUpperCase()], t.testata,
+        ...t.righe.map(r => r.map((v,i) => i ? Number(v.toFixed(2)) : v))]),
       [],
       ["INCASSO PER CENTRO DI COSTO"],
       ["Centro", "Incasso (€)", "Pezzi venduti"],
@@ -2398,8 +2444,13 @@ function useReport(dati, filtri) {
 
     let y = 178;
     y = titolo("Metodi di pagamento", y);
-    y = tavola(["Metodo", "Totale"],
-      Object.entries(payBreak).map(([m, v]) => [txt(m.charAt(0).toUpperCase()+m.slice(1)), eur(v)]), y);
+    y = tavola(["Metodo", "Scontrini", "% incasso", "Totale"],
+      perMetodo(pagamenti).map(m => [txt(nomeMetodo(m.nome)), String(m.n),
+        m.nome === "omaggio" ? "fuori incasso" : (scopeRev ? m.tot/scopeRev*100 : 0).toFixed(1).replace(".", ",") + "%", eur(m.tot)]), y);
+    tabellePagamenti().forEach(t => {
+      y = titolo(t.titolo, y);
+      y = tavola(t.testata.map(txt), t.righe.map(r => r.map((v,i) => i ? eur(v) : txt(v))), y);
+    });
 
     y = titolo("Incasso per centro di costo", y);
     y = tavola(["Centro", "Incasso", "Pezzi"],
@@ -2462,7 +2513,7 @@ function useReport(dati, filtri) {
   );
 
   return { deleteAllOrders, deleteOrder, reportDays, ordersF, scopeO, scopeRev, totalRev,
-           payBreak, prodottiVenduti, omaggi, omaggiVal, centriBreak, exportExcel, exportPDF,
+           pagamenti, prodottiVenduti, omaggi, omaggiVal, centriBreak, exportExcel, exportPDF,
            filtroCentriJSX };
 }
 
@@ -2541,6 +2592,69 @@ function ProdottiVenduti({ prodotti, conCentri, isMobile }) {
   );
 }
 
+/* Quanto è entrato in contanti, carta e Satispay. Si può vedere per metodo, oppure
+   raggruppato per centro o per giornata: ogni gruppo si apre e chiude toccandolo. */
+const CHIAVE_PAGAMENTI = CONFIG_PREFIX + "report_pagamenti";
+function MetodiPagamento({ righe, conCentri, conGiorni, isMobile }) {
+  const [scelta, setScelta] = useState(() => localStorage.getItem(CHIAVE_PAGAMENTI) || "");
+  const [chiusi, setChiusi] = useState([]);
+  const modi = [["","Metodo"],...(conCentri?[["centro","Centro"]]:[]),...(conGiorni?[["giorno","Giornata"]]:[])];
+  const modo = modi.some(m=>m[0]===scelta) ? scelta : "";
+  const scegli = m => { setScelta(m); setChiusi([]); try { localStorage.setItem(CHIAVE_PAGAMENTI, m); } catch (e) {} };
+  const { pagati, metodi, omaggi, gruppi, totale } = React.useMemo(() => {
+    const pagati = righe.filter(r => r.metodo !== "omaggio");
+    return { pagati, metodi:perMetodo(pagati), omaggi:sommaPagamenti(righe.filter(r => r.metodo === "omaggio")), totale:sommaPagamenti(pagati),
+      gruppi:modo === "centro" ? perCentroPagamento(pagati) : modo === "giorno" ? perGiornoPagamento(pagati) : null };
+  }, [righe, modo]);
+  const apriChiudi = n => setChiusi(p => p.includes(n) ? p.filter(x=>x!==n) : [...p, n]);
+
+  const perc = (v, su) => su ? (v/su*100).toFixed(1).replace(".", ",") + "%" : "0%";
+  const conta = n => n + (n === 1 ? " scontrino" : " scontrini");
+  const pillola = on => ({ background:on?"#dc2626":"#334155", border:"none", color:on?"#fff":"#e2e8f0", padding:"7px 12px", borderRadius:20, cursor:"pointer", fontSize:12, fontWeight:700, fontFamily:"inherit", whiteSpace:"nowrap" });
+  const riga = { display:"flex", alignItems:"center", gap:10, padding:"9px 0", borderBottom:"1px solid #334155", fontSize:isMobile?13:14 };
+  const importo = { fontWeight:800, color:"#4ade80", whiteSpace:"nowrap", textAlign:"right" };
+  const nota = { color:"#94a3b8", fontSize:12, lineHeight:1.5 };
+  const metodo = (m, su, dentro) => (
+    <div key={m.nome} data-metodo={m.nome} style={{...riga,...(dentro?{paddingLeft:22}:{})}}>
+      <span style={{fontSize:18}}>{iconaMetodo(m.nome)}</span>
+      <div style={{flex:1,minWidth:0}}>
+        <div style={{fontWeight:700}}>{nomeMetodo(m.nome)} <span style={{...nota,fontWeight:400}}>· {conta(m.n)}</span></div>
+        <div style={{height:6,background:"#334155",borderRadius:3,overflow:"hidden",marginTop:5}}><div style={{height:"100%",background:"#dc2626",width:(su?Math.max(0,Math.min(100,m.tot/su*100)):0)+"%"}}/></div>
+      </div>
+      <div style={{textAlign:"right"}}><div style={importo}>{fmt(m.tot)}</div><div style={nota}>{perc(m.tot, su)}</div></div>
+    </div>
+  );
+
+  return (
+    <div style={{background:"#1e293b",borderRadius:isMobile?10:12,padding:isMobile?14:20,border:"1px solid #334155",marginBottom:isMobile?10:16}}>
+      <h3 style={{fontSize:isMobile?14:15,fontWeight:700,marginBottom:10,color:"#f8fafc"}}>💳 Metodi di pagamento</h3>
+      {!righe.length ? <div style={{color:"#64748b",fontSize:13}}>Nessun dato</div> : <>
+        {modi.length > 1 && <div style={{display:"flex",gap:6,flexWrap:"wrap",marginBottom:6}}>
+          {modi.map(([m,nome])=><button key={m} aria-pressed={modo===m} onClick={()=>scegli(m)} style={pillola(modo===m)}>{nome}</button>)}
+        </div>}
+        {!gruppi ? metodi.map(m => metodo(m, totale.tot)) : gruppi.map(g => {
+          const aperto = !chiusi.includes(g.nome);
+          return (
+            <div key={"gruppo "+g.nome}>
+              <button onClick={()=>apriChiudi(g.nome)} aria-expanded={aperto}
+                style={{...riga,width:"100%",background:"transparent",border:"none",borderBottom:"1px solid #334155",padding:"11px 0",cursor:"pointer",fontFamily:"inherit",textAlign:"left",fontWeight:800,color:"#f8fafc"}}>
+                <span style={{flex:1,minWidth:0,overflowWrap:"anywhere"}}><span style={{display:"inline-block",width:18,color:"#94a3b8"}}>{aperto?"▾":"▸"}</span>{g.nome} <span style={{...nota,fontWeight:400}}>· {conta(g.n)}</span></span>
+                <span style={importo}>{fmt(g.tot)}</span>
+              </button>
+              {aperto && perMetodo(g.righe).map(m => metodo(m, g.tot, true))}
+            </div>
+          );
+        })}
+        <div style={{...riga,borderBottom:"none",fontWeight:900,color:"#f8fafc"}}>
+          <span style={{flex:1}}>Totale incassato</span><span>{fmt(totale.tot)}</span>
+        </div>
+        {omaggi.n > 0 && <div style={nota}>🎁 Omaggi, fuori dall'incasso: {fmt(omaggi.tot)} · {conta(omaggi.n)}</div>}
+        {pagati.some(r => r.metodo === "contanti") && <div style={nota}>In cassa "Contanti" è già selezionato: se chi incassa non lo cambia, la vendita finisce qui anche se è stata pagata con carta o Satispay.</div>}
+      </>}
+    </div>
+  );
+}
+
 /* ── PAGINA REPORT ── */
 const VOCI_REGISTRO = {
   ristampa:    { icona:"🖨", testo:v => "N. " + numeroSc(v.numero) + " ristampato (" + v.volta + "ª volta)" },
@@ -2612,7 +2726,7 @@ function PaginaReport({ dati: datiEvento, cassa, filtriReport, pagina, isMobile 
   const dati = limitato ? {...datiEvento, centri:centriLimite, tuttiCentri:datiEvento.centri, modoSemplice:centriLimite.length <= 1, limitato} : datiEvento;
   const { reportDay, setReportDay } = filtriReport;
   const { deleteAllOrders, deleteOrder, reportDays, ordersF, scopeO, scopeRev, totalRev,
-          payBreak, prodottiVenduti, omaggi, omaggiVal, centriBreak, exportExcel, exportPDF,
+          pagamenti, prodottiVenduti, omaggi, omaggiVal, centriBreak, exportExcel, exportPDF,
           filtroCentriJSX } = useReport(dati, filtriReport);
   const ristampe = React.useMemo(() => {
     const per = {};
@@ -2648,6 +2762,7 @@ function PaginaReport({ dati: datiEvento, cassa, filtriReport, pagina, isMobile 
           </div>
         ))}
       </div>
+      <MetodiPagamento righe={pagamenti} conCentri={!dati.modoSemplice} conGiorni={reportDay==="all" && reportDays.length>1} isMobile />
       <ProdottiVenduti prodotti={prodottiVenduti} conCentri={!dati.modoSemplice} isMobile />
       {/* Incasso per centro di costo */}
       <div style={{background:"#1e293b",borderRadius:10,padding:"14px",border:"1px solid #334155",marginBottom:10}}>
@@ -2717,20 +2832,8 @@ function PaginaReport({ dati: datiEvento, cassa, filtriReport, pagina, isMobile 
           </div>
         ))}
       </div>
+      <MetodiPagamento righe={pagamenti} conCentri={!dati.modoSemplice} conGiorni={reportDay==="all" && reportDays.length>1} />
       <ProdottiVenduti prodotti={prodottiVenduti} conCentri={!dati.modoSemplice} />
-      <div style={{marginBottom:16}}>
-        <div style={{background:"#1e293b",borderRadius:12,padding:20,border:"1px solid #334155"}}>
-          <h3 style={{fontSize:15,fontWeight:700,marginBottom:14,color:"#f8fafc"}}>💳 Metodi di Pagamento</h3>
-          {!Object.keys(payBreak).length&&<p style={{color:"#64748b"}}>Nessun dato</p>}
-          {Object.entries(payBreak).map(([m,v])=>(
-            <div key={m} style={{display:"flex",alignItems:"center",gap:10,marginBottom:10}}>
-              <span style={{textTransform:"capitalize",minWidth:70}}>{m}</span>
-              <div style={{flex:1,height:8,background:"#334155",borderRadius:4,overflow:"hidden"}}><div style={{height:"100%",background:"#dc2626",borderRadius:4,width:`${(v/(scopeRev||1)*100).toFixed(0)}%`,minWidth:4}}/></div>
-              <span style={{fontWeight:700,color:"#f87171",minWidth:70,textAlign:"right"}}>{fmt(v)}</span>
-            </div>
-          ))}
-        </div>
-      </div>
       <div style={{background:"#1e293b",borderRadius:12,padding:20,border:"1px solid #334155",marginBottom:16}}>
         <h3 style={{fontSize:15,fontWeight:700,marginBottom:14,color:"#f8fafc"}}>🏭 Incasso per centro di costo</h3>
         {!centriBreak.length&&<p style={{color:"#64748b"}}>Nessun dato</p>}
